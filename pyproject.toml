@@ -12,18 +12,25 @@ classifiers = [
   "Programming Language :: Python :: 3.12"
 ]
 dependencies = [
-  "gdsfactory>=9,<10",
-  "gdsfactoryplus>=1.8.20,<3",
   "gmsh",
   "httpx>=0.28.0",
+  # Previously pulled in through upstream gdsfactory.
+  "klayout",
+  "matplotlib",
   "meshio>=5.0.0",
   "nbformat>=4.2.0",
   "nest_asyncio2",
+  "numpy",
   "pdk-schema[sympy]~=0.3.0",
   "plotly",
+  "pydantic>=2",
+  "pydantic-extra-types",
   "pyvista>=0.43.0",
+  "pyyaml",
   # Touchstone I/O and network conversions (gsim.common.circuit).
   "scikit-rf>=1.0",
+  "scipy",
+  "shapely",
   "trame",
   "trame-vtk",
   "trame-vuetify",
@@ -59,6 +66,12 @@ qpdk = [
 tcad = [
   "devsim>=2.11.1",
   "scipy-openblas32",
+]
+# Upstream gdsfactory. Left out of the core so gsim installs next to gdsf's own
+# gdsfactory and gdsfactoryplus packages without replacing them.
+upstream = [
+  "gdsfactory>=9,<10",
+  "gdsfactoryplus>=1.8.20,<3",
 ]
 # Interactive 3-D visualization (PyVista + trame server rendering) with the
 # extra packages needed for reliable headless and notebook use.

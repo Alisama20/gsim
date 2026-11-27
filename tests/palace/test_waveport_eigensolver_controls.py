@@ -203,7 +203,7 @@ class TestMaxItsAndComplexCoarseSolve:
             eigensolver_complex_coarse_solve=True,
         )
         sim._configure_ports_on_component(port_stack)
-        (port,) = extract_ports(component, port_stack)
+        (port,) = extract_ports(component, port_stack, sim._port_info)
         assert port.eigensolver_max_its == 400
         assert port.eigensolver_complex_coarse_solve is True
 
