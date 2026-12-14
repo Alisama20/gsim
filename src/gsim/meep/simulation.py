@@ -1609,7 +1609,7 @@ class Simulation(CloudJobMixin, BaseModel):
             logger.warning(self._air_only_stack_warning())
             self._air_only_warned = True
 
-        import gdsfactory as gf
+        from gsim._gdsfactory import gf
 
         # Resolve the XZ cut Y-coordinate ('auto'/None -> bbox center).
         cut = self.solver.resolved_cut()

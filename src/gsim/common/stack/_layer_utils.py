@@ -6,11 +6,55 @@ Used by both ``extractor`` and ``visualization`` modules.
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+import re
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Literal
 
-from gdsfactory.technology import LayerLevel
+from gsim._gdsfactory import import_gdsfactory
+
+if TYPE_CHECKING:
+    from gdsfactory.technology import LayerLevel
 
 logger = logging.getLogger(__name__)
+
+
+def _set_active_pdk(pdk: Any) -> None:
+    """Make *pdk* the active PDK, even when another one shares its name."""
+    pdk_type = getattr(import_gdsfactory(), "Pdk", None)
+    if pdk_type is not None and isinstance(pdk, pdk_type):
+        pdk.activate(force=True)
+    else:
+        pdk.activate()
+
+
+@contextmanager
+def selected_pdk(pdk: Any | None) -> Generator[None]:
+    """Keep the explicitly selected *pdk* active, then restore the previous one.
+
+    Layer names (``"M3"``) are looked up through the *active* PDK's layer map.
+    A caller that selects a PDK by argument must get that PDK's layer map,
+    whichever PDK happens to be active. *pdk* is a PDK object or a module with
+    a ``PDK``; ``None`` and objects that cannot be activated change nothing.
+    """
+    target = getattr(pdk, "PDK", pdk)
+    if target is None or not callable(getattr(target, "activate", None)):
+        yield
+        return
+    gf = import_gdsfactory()
+    try:
+        previous = gf.get_active_pdk()
+    except ValueError:  # no PDK is active yet
+        previous = None
+    if previous is target:
+        yield
+        return
+    _set_active_pdk(target)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            _set_active_pdk(previous)
 
 
 def _tuple_from_layer_string(layer: str) -> tuple[int, int] | None:
@@ -18,7 +62,8 @@ def _tuple_from_layer_string(layer: str) -> tuple[int, int] | None:
 
     gdsf layer levels refer to their layer by name (``LogicalLayer.layer`` is
     ``"M3"``), not by a GDS pair, so a name is looked up through the active
-    PDK's layer map. Returns ``None`` when the string is neither form.
+    PDK's layer map (see :func:`selected_pdk` for an explicitly chosen PDK).
+    Returns ``None`` when the string is neither form.
     """
     if "/" in layer:
         parts = layer.split("/")
@@ -26,9 +71,8 @@ def _tuple_from_layer_string(layer: str) -> tuple[int, int] | None:
             return (int(parts[0]), int(parts[1]))
         except (ValueError, IndexError):
             return None
+    gf = import_gdsfactory()  # a missing gdsfactory is an error, not an unknown name
     try:
-        import gdsfactory as gf
-
         pair = tuple(gf.get_layer_tuple(layer))
     except Exception:
         return None
@@ -188,13 +232,69 @@ def get_gds_layer_tuple(layer_level: LayerLevel) -> tuple[int, int] | None:
     return None
 
 
+_WIDTH_TO_Z_IN_REPR = re.compile(
+    r"\bwidth_to_z\s*=\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*[,)]"
+)
+
+
+def _recovered_width_to_z(level: Any) -> float | None:
+    """Read ``width_to_z`` from a level that has no attribute for it.
+
+    gdsf's builtin ``LayerLevel`` accepts ``width_to_z`` in its constructor
+    but has no getter. The value may still be held by the level's dictionary
+    form (``to_dict``/``model_dump``/``dict``) or its ``repr``. Returns
+    ``None`` when no representation has it.
+    """
+    for method in ("to_dict", "model_dump", "dict"):
+        reader = getattr(level, method, None)
+        if not callable(reader):
+            continue
+        try:
+            data = reader()
+        except Exception:
+            continue
+        if isinstance(data, Mapping) and data.get("width_to_z") is not None:
+            try:
+                return float(data["width_to_z"])
+            except (TypeError, ValueError):
+                continue
+    try:
+        match = _WIDTH_TO_Z_IN_REPR.search(repr(level))
+    except Exception:
+        return None
+    return float(match.group(1)) if match else None
+
+
 def level_width_to_z(level: Any) -> float:
-    """Return ``LayerLevel.width_to_z``, ``0.0`` when the level has no such field.
+    """Return ``LayerLevel.width_to_z`` of *level*.
 
     gdsfactory's ``LayerLevel`` always has it. gdsf's builtin ``LayerLevel``
-    accepts ``width_to_z`` in its constructor but has no getter for it.
+    accepts ``width_to_z`` in its constructor but has no getter, so the value
+    is recovered from the level's dictionary form or ``repr``.
+
+    ``width_to_z`` positions the drawn outline along a sloped sidewall. A
+    vertical profile (``sidewall_angle == 0``) does not depend on it, so a
+    level whose value cannot be read counts as ``0.0`` then.
+
+    Raises:
+        ValueError: When the value cannot be read and the sidewall is not
+            vertical. Using ``0.0`` would shift the extruded solid.
     """
-    return float(getattr(level, "width_to_z", 0.0) or 0.0)
+    if hasattr(level, "width_to_z"):
+        return float(level.width_to_z or 0.0)
+    recovered = _recovered_width_to_z(level)
+    if recovered is not None:
+        return recovered
+    if float(getattr(level, "sidewall_angle", 0.0) or 0.0) != 0.0:
+        label = repr(getattr(level, "name", None) or level)
+        raise ValueError(
+            f"Layer level {label} has a sidewall angle of "
+            f"{level.sidewall_angle} degrees, but this gdsfactory does not expose "
+            "its width_to_z, which places the drawn outline along the sloped "
+            "sidewall. Use a vertical sidewall (sidewall_angle=0), or a "
+            "LayerLevel that exposes width_to_z."
+        )
+    return 0.0
 
 
 def level_bias(level: Any) -> Any:

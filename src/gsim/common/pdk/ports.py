@@ -4,15 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import partial
+from importlib import import_module
 from math import cos, isclose, radians, sin
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import gdsfactory as gf
-from gdsfactory.cross_section import CrossSection
 from shapely import Point
 
+from gsim._gdsfactory import gf, import_gdsfactory
 from gsim.common.pdk.models import ResolvedLayer, ResolvedPort, UnsupportedPortError
 from gsim.common.stack._layer_utils import _tuple_from_layer_string
+
+if TYPE_CHECKING:
+    from gdsfactory.cross_section import CrossSection
+
+
+def _cross_section_type() -> type[CrossSection]:
+    """Return gdsfactory's ``CrossSection``, importing gdsfactory on first use."""
+    import_gdsfactory()
+    return import_module("gdsfactory.cross_section").CrossSection
+
 
 _ANGLE_TOLERANCE_DEGREES = 1e-6
 _PORT_POSITION_TOLERANCE_UM = 1e-6
@@ -207,7 +217,7 @@ class _CrossSections:
                     f"Port {port.name!r} cross_section_settings must be a mapping."
                 )
             if settings is not None and "sections" in settings:
-                load = partial(CrossSection.model_validate, settings)
+                load = partial(_cross_section_type().model_validate, settings)
             elif callable(getter) and name is not None:
                 load = partial(getter, name, **(settings or {}))
             else:
@@ -221,7 +231,7 @@ class _CrossSections:
                     f"Could not resolve cross-section metadata for port {port.name!r}: "
                     f"{error}. Supply a valid cross-section or port_layer_map."
                 ) from error
-            if not isinstance(cross_section, CrossSection):
+            if not isinstance(cross_section, _cross_section_type()):
                 raise UnsupportedPortError(
                     f"Port {port.name!r} requires a gdsfactory CrossSection."
                 )
@@ -235,7 +245,7 @@ class _CrossSections:
                     except Exception:
                         # Unrelated factories may require explicit settings.
                         continue
-                    if isinstance(cross_section, CrossSection):
+                    if isinstance(cross_section, _cross_section_type()):
                         self._registered.append(cross_section)
         return self._registered
 

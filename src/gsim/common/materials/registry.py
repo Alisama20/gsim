@@ -3,9 +3,9 @@
 from collections.abc import Mapping
 from typing import Any, Literal
 
-import gdsfactory as gf
 from pdk_schema import MaterialCard
 
+from gsim._gdsfactory import gf
 from gsim.common.materials.air import AIR
 from gsim.common.materials.lithium_niobate import (
     LINBO3_MGO5_GAYER,

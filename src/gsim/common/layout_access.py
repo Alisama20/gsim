@@ -52,7 +52,7 @@ def default_dbu() -> float:
     Upstream gdsfactory has a klayout layout behind ``gf.kcl``; other
     implementations have ``gf.kcl.dbu`` only.
     """
-    import gdsfactory as gf
+    from gsim._gdsfactory import gf
 
     layout = getattr(gf.kcl, "layout", None)
     return layout.dbu if layout is not None else float(gf.kcl.dbu)

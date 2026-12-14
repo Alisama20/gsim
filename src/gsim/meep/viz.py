@@ -59,7 +59,9 @@ def build_geometry_model(
     Raises:
         ValueError: If no active PDK with a layer_stack.
     """
-    import gdsfactory as gf
+    from gsim._gdsfactory import import_gdsfactory
+
+    gf = import_gdsfactory()  # raises the install hint when it is missing
 
     from gsim.common.geometry_model import extract_geometry_model
     from gsim.common.layered_component import LayeredComponentBase

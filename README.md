@@ -32,8 +32,18 @@ with minimal boilerplate.
 ## Installation
 
 ```bash
+pip install "gsim[upstream]"
+```
+
+The `upstream` extra adds the open-source `gdsfactory` and the `gdsfactoryplus` cloud client. Use it for a standalone
+install. Inside GDSFactory+, which ships its own `gdsfactory`, install plain `gsim` so that package is not replaced:
+
+```bash
 pip install gsim
 ```
+
+`import gsim` works either way. Without any `gdsfactory`, the first call that needs one raises an `ImportError` that
+says to install `gsim[upstream]`.
 
 The thermal solver needs the `femwell` extra:
 

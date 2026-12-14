@@ -107,8 +107,13 @@ start small; use `"default"` or `"fine"` once the geometry is right.
 ## Installation
 
 ```bash
-pip install gsim
+pip install "gsim[upstream]"
 ```
+
+The `upstream` extra adds the open-source `gdsfactory` and the `gdsfactoryplus` cloud client, for a standalone install.
+Inside GDSFactory+, which ships its own `gdsfactory`, install plain `pip install gsim` so that package is not replaced.
+`import gsim` works either way; without any `gdsfactory`, the first call that needs one raises an `ImportError` that
+says to install `gsim[upstream]`.
 
 Optional extras bring in the solvers behind `gsim.tcad` and `gsim.femwell`, and the Quantum PDK used by the QPDK notebooks:
 

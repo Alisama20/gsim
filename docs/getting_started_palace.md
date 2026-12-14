@@ -12,8 +12,9 @@ PDK and shows the results of its cloud run.
 ## What you need
 
 - Python 3.12. gsim declares `requires-python = "~=3.12.0"`.
-- `pip install gsim`. This brings in gdsfactory (with its generic PDK, `gf.gpdk`), the Gmsh mesher and the
-  `gdsfactoryplus` client that submits cloud jobs. You do not need a local Palace installation for the cloud route.
+- `pip install "gsim[upstream]"` for a standalone install. This brings in gdsfactory (with its generic PDK,
+  `gf.gpdk`), the Gmsh mesher and the `gdsfactoryplus` client that submits cloud jobs. Inside GDSFactory+, which ships
+  its own gdsfactory, install plain `gsim`. You do not need a local Palace installation for the cloud route.
 - A [GDSFactory+](https://gdsfactory.com) account, for the cloud solve in step 5. Everything before `run()` works
   without one.
 

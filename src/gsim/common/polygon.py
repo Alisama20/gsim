@@ -148,8 +148,9 @@ def _component_bbox_region(component: GFComponent) -> Any:
 
 def _background_exclusions(component: GFComponent, layer) -> Any:
     """Collect the source masks removed from a blanket film."""
-    import gdsfactory as gf
     import klayout.db as kdb
+
+    from gsim._gdsfactory import gf
 
     excluded = kdb.Region()
     if not _has_klayout_cell(component):

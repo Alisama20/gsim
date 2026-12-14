@@ -8,10 +8,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
-from gdsfactory.technology import LayerStack as GfLayerStack
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from gsim.common.materials.registry import get_project_material_cards
@@ -19,12 +18,16 @@ from gsim.common.stack._layer_utils import (
     classify_layer_type,
     get_gds_layer_tuple,
     has_boolean_layer,
+    selected_pdk,
 )
 from gsim.common.stack.materials import (
     MATERIALS_DB,
     get_material_properties,
 )
 from gsim.common.stack.rf_materials import constant_rf_properties
+
+if TYPE_CHECKING:
+    from gdsfactory.technology import LayerStack as GfLayerStack
 
 logger = logging.getLogger(__name__)
 
@@ -930,7 +933,9 @@ def extract_from_pdk(
     if gf_layer_stack is None:
         raise ValueError(f"Could not find layer stack in PDK: {pdk_module}")
 
-    stack = extract_layer_stack(gf_layer_stack, pdk_name=pdk_name, **kwargs)
+    # Layer names resolve through the active PDK, which must be the selected one.
+    with selected_pdk(pdk_module):
+        stack = extract_layer_stack(gf_layer_stack, pdk_name=pdk_name, **kwargs)
 
     # PDK process values take precedence over generic bulk-material defaults.
     cards = get_project_material_cards(pdk_module)

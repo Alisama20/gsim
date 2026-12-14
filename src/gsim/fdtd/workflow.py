@@ -10,9 +10,9 @@ from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any, Self
 
-import gdsfactory as gf
 from pdk_schema import Index, ScalarValue
 
+from gsim._gdsfactory import gf
 from gsim.common.cloud import CloudJobMixin
 from gsim.common.materials import (
     MaterialResolutionError,

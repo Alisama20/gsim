@@ -7,10 +7,10 @@ from dataclasses import replace
 from math import isfinite, radians, tan
 from typing import Any
 
-import gdsfactory as gf
 from pdk_schema import MaterialCard
 from shapely import box
 
+from gsim._gdsfactory import gf
 from gsim.common.geometry import PortZBounds
 from gsim.common.materials import (
     MaterialResolutionError,
@@ -34,6 +34,7 @@ from gsim.common.stack._layer_utils import (
     level_bias,
     level_width_to_z,
     level_z_to_bias,
+    selected_pdk,
 )
 
 
@@ -282,6 +283,34 @@ def resolve_passive_pcell(
     value derives the vertical window from the resolved port heights.
     """
     pdk_object, pdk_or_module = _resolve_pdk(pdk)
+    # Layer names resolve through the active PDK: keep the selected one active
+    # for the whole resolution, then restore the caller's.
+    with selected_pdk(pdk_object):
+        return _resolve_in_selected_pdk(
+            pdk_object,
+            pdk_or_module,
+            component,
+            settings,
+            wavelength_um,
+            port_layer_map,
+            z_bounds,
+            x_bounds,
+            y_bounds,
+        )
+
+
+def _resolve_in_selected_pdk(
+    pdk_object: Any,
+    pdk_or_module: Any | None,
+    component: Any,
+    settings: Mapping[str, Any] | None,
+    wavelength_um: float,
+    port_layer_map: Mapping[tuple[int, int], str | tuple[str, ...]] | None,
+    z_bounds: tuple[float, float] | PortZBounds | None,
+    x_bounds: tuple[float, float] | None,
+    y_bounds: tuple[float, float] | None,
+) -> ResolvedPassivePcell:
+    """Do the work of :func:`resolve_passive_pcell` with *pdk_object* active."""
     resolved_component = _resolve_component(pdk_object, component, settings)
     layer_stack = _resolve_layer_stack(pdk_object)
     try:

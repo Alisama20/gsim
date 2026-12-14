@@ -7,12 +7,15 @@ thicknesses, and layer numbers.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import plotly.graph_objects as go
-from gdsfactory.technology import LayerStack as GfLayerStack
 
 from gsim.common.stack._layer_utils import classify_layer_type, get_gds_layer_tuple
 from gsim.common.stack.extractor import Layer, LayerStack
+
+if TYPE_CHECKING:
+    from gdsfactory.technology import LayerStack as GfLayerStack
 
 
 @dataclass

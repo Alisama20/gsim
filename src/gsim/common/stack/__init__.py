@@ -20,9 +20,9 @@ from __future__ import annotations
 import warnings
 from pathlib import Path
 
-import gdsfactory as gf
 import yaml
 
+from gsim._gdsfactory import gf
 from gsim.common.stack.emx import (
     EmxImportWarning,
     load_emx_proc,

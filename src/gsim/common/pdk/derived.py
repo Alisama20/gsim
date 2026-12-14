@@ -85,7 +85,7 @@ def get_component_with_derived_layers(layer_stack: Any, component: Any) -> Any:
     if callable(method):
         return method(component)
 
-    import gdsfactory as gf
+    from gsim._gdsfactory import gf
 
     dbu = layout_dbu(component)
     derived = gf.Component()

@@ -39,7 +39,7 @@ from gsim.common.pdk.resolve import (
     _resolve_pdk,
     _resolve_project_cards,
 )
-from gsim.common.stack._layer_utils import get_gds_layer_tuple
+from gsim.common.stack._layer_utils import get_gds_layer_tuple, selected_pdk
 from gsim.common.stack.materials import (
     MaterialProperties,
     get_material_properties,
@@ -332,6 +332,13 @@ def resolve_layer_stack(
 
     drawn = _drawn_layers(component)
 
+    # Layer names resolve through the active PDK, which must be the selected one.
+    with selected_pdk(pdk_object):
+        gds_layers = {
+            key: get_gds_layer_tuple(layer_level) or (0, 0)
+            for key, layer_level in layer_stack.layers.items()
+        }
+
     layers: dict[str, ResolvedProcessLayer] = {}
     materials: dict[str, Mapping[str, Any]] = {}
     notes: list[str] = []
@@ -350,7 +357,7 @@ def resolve_layer_stack(
         thickness = float(layer_level.thickness or 0.0)
         zmax = zmin + thickness
 
-        gds_layer = get_gds_layer_tuple(layer_level) or (0, 0)
+        gds_layer = gds_layers[key]
 
         hint = _layer_role_hint(layer_level)
         is_drawn = True if drawn is None else gds_layer in drawn

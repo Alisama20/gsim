@@ -52,7 +52,7 @@ def allocate_physical_layers(
 
 def _active_gdsfactory_stack(stack: Any) -> Any | None:
     """Return the matching active-PDK stack, if *stack* came from that PDK."""
-    import gdsfactory as gf
+    from gsim._gdsfactory import gf
 
     try:
         pdk = gf.get_active_pdk()
@@ -132,7 +132,7 @@ def materialize_physical_layers(component: Any, stack: Any) -> PhysicalLayerExpo
     fall back to reading their concrete ``gds_layer`` directly.  The returned
     component and both returned stacks must be consumed together.
     """
-    import gdsfactory as gf
+    from gsim._gdsfactory import gf
 
     source_stack = _active_gdsfactory_stack(stack)
     used_layers = {tuple(layer) for layer in component.layers}

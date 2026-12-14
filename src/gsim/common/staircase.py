@@ -1475,7 +1475,7 @@ def build_staircase_cross_section(
             Strips are used at once, or the strip count or geometry is
             not usable.
     """
-    import gdsfactory as gf
+    from gsim._gdsfactory import gf
 
     runs, bands = _resolve_segments(
         segments,
