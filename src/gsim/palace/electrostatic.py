@@ -6,29 +6,31 @@ capacitance matrices between terminals.
 
 from __future__ import annotations
 
+import json
 import logging
-import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import Field, PrivateAttr
 
-from gsim.common import Geometry, LayerStack
-from gsim.palace.base import PalaceSimMixin
+from gsim.palace.base import _PalaceSimBase
+from gsim.palace.capacitance import CapacitanceMatrices, load_capacitance
 from gsim.palace.models import (
     ElectrostaticConfig,
-    MaterialConfig,
-    MeshConfig,
-    NumericalConfig,
-    SimulationResult,
+    ElectrostaticSolverConfig,
     TerminalConfig,
-    ValidationResult,
+    WavePortConfig,
 )
+from gsim.palace.models.solver import warn_legacy_solver_setting
+
+if TYPE_CHECKING:
+    from gsim.palace.results import PalaceTextResults
+    from gsim.palace.terminals import ResolvedTerminal
 
 logger = logging.getLogger(__name__)
 
 
-class ElectrostaticSim(PalaceSimMixin, BaseModel):
+class ElectrostaticSim(_PalaceSimBase):
     """Electrostatic simulation for capacitance matrix extraction.
 
     This class configures and runs electrostatic simulations to extract
@@ -40,13 +42,14 @@ class ElectrostaticSim(PalaceSimMixin, BaseModel):
         >>>
         >>> sim = ElectrostaticSim()
         >>> sim.set_geometry(component)
-        >>> sim.set_stack(air_above=300.0)
-        >>> sim.add_terminal("T1", layer="topmetal2")
-        >>> sim.add_terminal("T2", layer="topmetal2")
-        >>> sim.set_electrostatic()
+        >>> sim.set_stack()
+        >>> sim.set_airbox(margin_x=120.0, margin_above=120.0, margin_below=20.0)
+        >>> sim.add_terminal("T1", net="PLUS")  # two electrodes, even on one layer
+        >>> sim.add_terminal("T2", net="MINUS")
         >>> sim.set_output_dir("./sim")
         >>> sim.mesh(preset="default")
-        >>> results = sim.simulate()
+        >>> results = sim.run()  # dict[str, Path]
+        >>> print(results["terminal-C.csv"])
 
     Attributes:
         geometry: Wrapped gdsfactory Component (from common)
@@ -54,34 +57,43 @@ class ElectrostaticSim(PalaceSimMixin, BaseModel):
         terminals: List of terminal configurations
         electrostatic: Electrostatic simulation configuration
         materials: Material property overrides
-        numerical: Numerical solver configuration
+        solver: Grouped numerical and problem-specific solver configuration
     """
 
-    model_config = ConfigDict(
-        validate_assignment=True,
-        arbitrary_types_allowed=True,
-    )
+    simulation_type: Literal["electrostatic"] = "electrostatic"
 
-    # Composed objects (from common)
-    geometry: Geometry | None = None
-    stack: LayerStack | None = None
+    ports: None = None
+    cpw_ports: None = None
+    two_terminal_ports: None = None
+    wave_ports: list[WavePortConfig] = Field(default_factory=list)
 
     # Terminal configurations (no ports in electrostatic)
     terminals: list[TerminalConfig] = Field(default_factory=list)
+    # What conductors that are in no terminal do: ground, or float
+    unassigned_conductors: Literal["ground", "floating"] = "ground"
 
-    # Electrostatic simulation config
-    electrostatic: ElectrostaticConfig = Field(default_factory=ElectrostaticConfig)
+    absorbing_boundary: bool = False
 
-    # Material overrides and numerical config
-    materials: dict[str, MaterialConfig] = Field(default_factory=dict)
-    numerical: NumericalConfig = Field(default_factory=NumericalConfig)
-
-    # Stack configuration (stored as kwargs until resolved)
-    _stack_kwargs: dict[str, Any] = PrivateAttr(default_factory=dict)
+    solver: ElectrostaticSolverConfig = Field(default_factory=ElectrostaticSolverConfig)
 
     # Internal state
-    _output_dir: Path | None = PrivateAttr(default=None)
     _configured_terminals: bool = PrivateAttr(default=False)
+    # Terminals resolved to nets by the last write_config (net mode only)
+    _resolved_terminals: list[Any] | None = PrivateAttr(default=None)
+
+    # Legacy solver settings
+
+    @property
+    def electrostatic(self) -> ElectrostaticConfig:
+        """Deprecated alias for solver.electrostatic, retaining the original type."""
+        warn_legacy_solver_setting("sim.electrostatic", "sim.solver.electrostatic")
+        return self.solver.electrostatic
+
+    @electrostatic.setter
+    def electrostatic(self, value: ElectrostaticConfig | dict[str, Any]) -> None:
+        """Replace electrostatic settings through their deprecated top-level name."""
+        warn_legacy_solver_setting("sim.electrostatic", "sim.solver.electrostatic")
+        self._set_problem_settings("electrostatic", value)
 
     # -------------------------------------------------------------------------
     # Terminal methods
@@ -91,19 +103,50 @@ class ElectrostaticSim(PalaceSimMixin, BaseModel):
         self,
         name: str,
         *,
-        layer: str,
+        layer: str | None = None,
+        net: str | None = None,
+        region: (
+            tuple[float, float, float, float] | list[tuple[float, float]] | None
+        ) = None,
+        floating: bool = False,
     ) -> None:
         """Add a terminal for capacitance extraction.
 
-        Terminals define conductor surfaces for capacitance matrix extraction.
+        A terminal selects conductors in one of three ways; give at least one
+        of ``layer``, ``net`` and ``region``.
+
+        - ``layer`` alone selects every conductor shape on that layer. When no
+          terminal uses ``net``, ``region`` or ``floating``, this is the whole
+          behaviour (layer mode), and two electrodes on one layer are one
+          terminal.
+        - ``net`` selects a connected conductor, metal and vias on all the
+          layers it spans, by the name in :meth:`nets`: the names of the ports
+          on it joined by ``+``, or ``net<k>``, or the name of one port on it.
+        - ``region`` selects every connected conductor with a shape in a box
+          or polygon, optionally only on ``layer``. It always selects whole
+          nets.
+
+        Once any terminal uses nets, ``layer`` alone means every net with a
+        shape on that layer, including the metal that vias join to it on other
+        layers. Check the selection with :meth:`resolve_terminals`.
 
         Args:
             name: Terminal name
-            layer: Target conductor layer
+            layer: Target conductor layer. With ``region`` it limits the shapes
+                tested against the region.
+            net: Name of a net or of a port on it; not combined with
+                ``region`` or ``layer``.
+            region: Box ``(xmin, ymin, xmax, ymax)`` or list of at least three
+                ``(x, y)`` points of a polygon, in um.
+            floating: Solve the conductor but leave it undriven: it is
+                eliminated from the capacitance matrix by
+                :meth:`load_capacitance`.
 
         Example:
-            >>> sim.add_terminal("T1", layer="topmetal2")
-            >>> sim.add_terminal("T2", layer="topmetal2")
+            >>> sim.add_terminal("TOP", net="PLUS")
+            >>> sim.add_terminal("LEFT", region=(0, 0, 20, 20), layer="m1")
+            >>> sim.add_terminal("SHIELD", net="net3", floating=True)
+            >>> sim.add_terminal("T1", layer="metal5")  # the whole layer
         """
         # Remove existing terminal with same name
         self.terminals = [t for t in self.terminals if t.name != name]
@@ -111,7 +154,133 @@ class ElectrostaticSim(PalaceSimMixin, BaseModel):
             TerminalConfig(
                 name=name,
                 layer=layer,
+                net=net,
+                region=region,
+                floating=floating,
             )
+        )
+
+    def set_unassigned_conductors(self, mode: Literal["ground", "floating"]) -> None:
+        """Choose what happens to conductors that are in no terminal.
+
+        Args:
+            mode: ``"ground"`` (default) puts them at zero potential. With
+                ``"floating"`` each one becomes an extra terminal named after
+                its net, solved and eliminated by :meth:`load_capacitance`.
+                PEC blocks always stay grounded.
+
+        Example:
+            >>> sim.set_unassigned_conductors("floating")
+        """
+        self.unassigned_conductors = mode
+
+    def _mesh_by_net(self) -> bool:
+        """Whether the mesh must carry one physical group per net.
+
+        True when any terminal uses ``net``, ``region`` or ``floating``, or when
+        the conductors in no terminal float. Layer-only simulations return
+        False and take the layer path.
+        """
+        return self.unassigned_conductors == "floating" or any(
+            t.net is not None or t.region is not None or t.floating
+            for t in self.terminals
+        )
+
+    def _config_terminals(
+        self, groups: dict[str, Any]
+    ) -> list[ResolvedTerminal] | None:
+        """The terminals resolved to nets for the config, when the mesh has nets.
+
+        Checks that the nets of the geometry are still the ones of the mesh,
+        keeps the resolved terminals for :meth:`load_capacitance` and writes
+        them to ``terminals.json`` in the output directory. A layer-only
+        simulation gets None and no ``terminals.json``.
+
+        Raises:
+            ValueError: If the mesh and the terminals do not fit each other:
+                the mode (layers or nets) changed since ``mesh()``, or the nets
+                differ from those of the mesh.
+        """
+        from gsim.palace.terminals import resolve_terminals
+
+        mesh_nets = groups.get("nets")
+        by_net = self._mesh_by_net()
+        out_dir = Path(self._require_mesh_result().output_dir)
+        path = out_dir / "terminals.json"
+        if mesh_nets is None:
+            if by_net:
+                raise ValueError(
+                    "The terminals select nets (net=, region=, floating or "
+                    "floating unassigned conductors), but the mesh has one "
+                    "physical group per layer. Run mesh() again."
+                )
+            path.unlink(missing_ok=True)  # left by an earlier net-mode mesh
+            self._resolved_terminals = None
+            return None
+        if not by_net:
+            raise ValueError(
+                "The mesh has one physical group per net, but the terminals now "
+                "select whole layers. Run mesh() again."
+            )
+
+        nets = self.nets()
+        same = len(nets) == len(mesh_nets) and all(
+            net.name == entry["name"] and list(net.layers) == entry["layers"]
+            for net, entry in zip(nets, mesh_nets, strict=True)
+        )
+        if not same:
+            raise ValueError(
+                "The nets of the geometry differ from the nets of the mesh "
+                f"({len(nets)} against {len(mesh_nets)}, or other names or "
+                "layers). Run mesh() again (decimate_tolerance can change nets)."
+            )
+        resolved = resolve_terminals(
+            self.terminals, nets, unassigned=self.unassigned_conductors
+        )
+        self._resolved_terminals = resolved
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "index": index,
+                        "name": terminal.name,
+                        "nets": list(terminal.nets),
+                        "net_names": list(terminal.net_names),
+                        "floating": terminal.floating,
+                    }
+                    for index, terminal in enumerate(resolved, start=1)
+                ],
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return resolved
+
+    def resolve_terminals(self) -> list[ResolvedTerminal]:
+        """Show which nets each terminal drives, without meshing.
+
+        Applies the terminal selections to :meth:`nets`. Use it to check a
+        configuration before meshing; ``validate_config()`` and ``mesh()`` run
+        the same check when a terminal uses nets.
+
+        Returns:
+            The terminals in the order they were added, then one floating
+            terminal per unassigned net when ``unassigned_conductors`` is
+            ``"floating"``. Each lists the names and positions of its nets.
+
+        Raises:
+            ValueError: If no geometry has been set, a net or layer is
+                unknown, a selection matches no net, a net is in two terminals,
+                or every terminal is floating.
+
+        Example:
+            >>> for terminal in sim.resolve_terminals():
+            ...     print(terminal.name, terminal.net_names, terminal.floating)
+        """
+        from gsim.palace.terminals import resolve_terminals
+
+        return resolve_terminals(
+            self.terminals, self.nets(), unassigned=self.unassigned_conductors
         )
 
     # -------------------------------------------------------------------------
@@ -131,276 +300,87 @@ class ElectrostaticSim(PalaceSimMixin, BaseModel):
         Example:
             >>> sim.set_electrostatic(save_fields=1)
         """
-        self.electrostatic = ElectrostaticConfig(
+        self.solver.electrostatic = ElectrostaticConfig(
             save_fields=save_fields,
         )
 
     # -------------------------------------------------------------------------
-    # Validation
+    # Results
     # -------------------------------------------------------------------------
 
-    def validate_config(self) -> ValidationResult:
-        """Validate the simulation configuration.
+    def _terminal_labels(self) -> tuple[list[str], list[str]]:
+        """Names of the Palace terminals in index order, and the floating ones.
 
-        Returns:
-            ValidationResult with validation status and messages
-        """
-        errors = []
-        warnings_list = []
-
-        # Check geometry
-        if self.geometry is None:
-            errors.append("No component set. Call set_geometry(component) first.")
-
-        # Check stack
-        if self.stack is None and not self._stack_kwargs:
-            warnings_list.append(
-                "No stack configured. Will use active PDK with defaults."
-            )
-
-        # Electrostatic requires at least 2 terminals
-        if len(self.terminals) < 2:
-            errors.append(
-                "Electrostatic simulation requires at least 2 terminals. "
-                "Call add_terminal() to add terminals."
-            )
-
-        # Validate terminal configurations
-        errors.extend(
-            f"Terminal '{terminal.name}': 'layer' is required"
-            for terminal in self.terminals
-            if not terminal.layer
-        )
-
-        valid = len(errors) == 0
-        return ValidationResult(valid=valid, errors=errors, warnings=warnings_list)
-
-    # -------------------------------------------------------------------------
-    # Internal helpers
-    # -------------------------------------------------------------------------
-
-    def _generate_mesh_internal(
-        self,
-        output_dir: Path,
-        mesh_config: MeshConfig,
-        model_name: str,
-        verbose: bool,
-    ) -> SimulationResult:
-        """Internal mesh generation."""
-        from gsim.palace.mesh import MeshConfig as LegacyMeshConfig
-        from gsim.palace.mesh import generate_mesh
-
-        component = self.geometry.component if self.geometry else None
-
-        legacy_mesh_config = LegacyMeshConfig(
-            refined_mesh_size=mesh_config.refined_mesh_size,
-            max_mesh_size=mesh_config.max_mesh_size,
-            cells_per_wavelength=mesh_config.cells_per_wavelength,
-            margin=mesh_config.margin,
-            air_above=mesh_config.air_above,
-            fmax=mesh_config.fmax,
-            show_gui=mesh_config.show_gui,
-            preview_only=mesh_config.preview_only,
-            planar_conductors=mesh_config.planar_conductors,
-        )
-
-        stack = self._resolve_stack()
-
-        if verbose:
-            logger.info("Generating mesh in %s", output_dir)
-
-        mesh_result = generate_mesh(
-            component=component,
-            stack=stack,
-            ports=[],  # No ports for electrostatic
-            output_dir=output_dir,
-            config=legacy_mesh_config,
-            model_name=model_name,
-            driven_config=None,  # No driven config for electrostatic
-        )
-
-        return SimulationResult(
-            mesh_path=mesh_result.mesh_path,
-            output_dir=output_dir,
-            config_path=mesh_result.config_path,
-            port_info=mesh_result.port_info,
-            mesh_stats=mesh_result.mesh_stats,
-        )
-
-    # -------------------------------------------------------------------------
-    # Preview
-    # -------------------------------------------------------------------------
-
-    def preview(
-        self,
-        *,
-        preset: Literal["coarse", "default", "fine"] | None = None,
-        refined_mesh_size: float | None = None,
-        max_mesh_size: float | None = None,
-        margin: float | None = None,
-        air_above: float | None = None,
-        fmax: float | None = None,
-        planar_conductors: bool | None = None,
-        show_gui: bool = True,
-    ) -> None:
-        """Preview the mesh without running simulation.
-
-        Args:
-            preset: Mesh quality preset ("coarse", "default", "fine")
-            refined_mesh_size: Mesh size near conductors (um)
-            max_mesh_size: Max mesh size in air/dielectric (um)
-            margin: XY margin around design (um)
-            air_above: Air above top metal (um)
-            fmax: Max frequency for mesh sizing (Hz)
-            planar_conductors: Treat conductors as 2D PEC surfaces
-            show_gui: Show gmsh GUI for interactive preview
-
-        Example:
-            >>> sim.preview(preset="fine", planar_conductors=True, show_gui=True)
-        """
-        from gsim.palace.mesh import MeshConfig as LegacyMeshConfig
-        from gsim.palace.mesh import generate_mesh
-
-        component = self.geometry.component if self.geometry else None
-
-        validation = self.validate_config()
-        if not validation.valid:
-            raise ValueError("Invalid configuration:\n" + "\n".join(validation.errors))
-
-        mesh_config = self._build_mesh_config(
-            preset=preset,
-            refined_mesh_size=refined_mesh_size,
-            max_mesh_size=max_mesh_size,
-            margin=margin,
-            air_above=air_above,
-            fmax=fmax,
-            planar_conductors=planar_conductors,
-            show_gui=show_gui,
-        )
-
-        stack = self._resolve_stack()
-
-        legacy_mesh_config = LegacyMeshConfig(
-            refined_mesh_size=mesh_config.refined_mesh_size,
-            max_mesh_size=mesh_config.max_mesh_size,
-            cells_per_wavelength=mesh_config.cells_per_wavelength,
-            margin=mesh_config.margin,
-            air_above=mesh_config.air_above,
-            fmax=mesh_config.fmax,
-            show_gui=show_gui,
-            preview_only=True,
-            planar_conductors=mesh_config.planar_conductors,
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            generate_mesh(
-                component=component,
-                stack=stack,
-                ports=[],
-                output_dir=tmpdir,
-                config=legacy_mesh_config,
-            )
-
-    # -------------------------------------------------------------------------
-    # Mesh generation
-    # -------------------------------------------------------------------------
-
-    def mesh(
-        self,
-        *,
-        preset: Literal["coarse", "default", "fine"] | None = None,
-        refined_mesh_size: float | None = None,
-        max_mesh_size: float | None = None,
-        margin: float | None = None,
-        air_above: float | None = None,
-        fmax: float | None = None,
-        planar_conductors: bool | None = None,
-        show_gui: bool = False,
-        model_name: str = "palace",
-        verbose: bool = True,
-    ) -> SimulationResult:
-        """Generate the mesh for Palace simulation.
-
-        Requires set_output_dir() to be called first.
-
-        Args:
-            preset: Mesh quality preset ("coarse", "default", "fine")
-            refined_mesh_size: Mesh size near conductors (um), overrides preset
-            max_mesh_size: Max mesh size in air/dielectric (um), overrides preset
-            margin: XY margin around design (um), overrides preset
-            air_above: Air above top metal (um), overrides preset
-            fmax: Max frequency for mesh sizing (Hz) - less relevant for electrostatic
-            planar_conductors: Treat conductors as 2D PEC surfaces, overrides mesh_config
-            show_gui: Show gmsh GUI during meshing
-            model_name: Base name for output files
-            verbose: Print progress messages
-
-        Returns:
-            SimulationResult with mesh path
+        In net mode these are the resolved terminals of the last
+        ``write_config()``, or ``terminals.json`` in the output directory when
+        this object has not written the config; they include the automatic
+        floating terminals. Otherwise they are the layer terminals as added.
 
         Raises:
-            ValueError: If output_dir not set or configuration is invalid
-
-        Example:
-            >>> sim.set_output_dir("./sim")
-            >>> result = sim.mesh(preset="fine", planar_conductors=True)
-            >>> print(f"Mesh saved to: {result.mesh_path}")
+            ValueError: If the terminals select nets and neither the resolved
+                terminals nor ``terminals.json`` are available.
         """
-        if self._output_dir is None:
-            raise ValueError("Output directory not set. Call set_output_dir() first.")
-
-        mesh_config = self._build_mesh_config(
-            preset=preset,
-            refined_mesh_size=refined_mesh_size,
-            max_mesh_size=max_mesh_size,
-            margin=margin,
-            air_above=air_above,
-            fmax=fmax,
-            planar_conductors=planar_conductors,
-            show_gui=show_gui,
+        if not self._mesh_by_net():
+            return [terminal.name for terminal in self.terminals], []
+        if self._resolved_terminals is not None:
+            return (
+                [t.name for t in self._resolved_terminals],
+                [t.name for t in self._resolved_terminals if t.floating],
+            )
+        path = self._output_dir / "terminals.json" if self._output_dir else None
+        if path is None or not path.exists():
+            msg = (
+                "The terminals select nets, so their order in Palace follows "
+                "the nets; call write_config() (or run()) first, or set the "
+                "output directory that holds terminals.json."
+            )
+            raise ValueError(msg)
+        entries = json.loads(path.read_text(encoding="utf-8"))
+        return (
+            [entry["name"] for entry in entries],
+            [entry["name"] for entry in entries if entry["floating"]],
         )
 
-        validation = self.validate_config()
-        if not validation.valid:
-            raise ValueError("Invalid configuration:\n" + "\n".join(validation.errors))
-
-        output_dir = self._output_dir
-
-        self._resolve_stack()
-
-        return self._generate_mesh_internal(
-            output_dir=output_dir,
-            mesh_config=mesh_config,
-            model_name=model_name,
-            verbose=verbose,
-        )
-
-    # -------------------------------------------------------------------------
-    # Simulation
-    # -------------------------------------------------------------------------
-
-    def simulate(
+    def load_capacitance(
         self,
-        output_dir: str | Path | None = None,
+        results: dict[str, Path] | PalaceTextResults | str | Path,
         *,
-        verbose: bool = True,
-    ) -> dict[str, Path]:
-        """Run electrostatic simulation on GDSFactory+ cloud.
+        eliminate_floating: bool = True,
+    ) -> CapacitanceMatrices:
+        """Load the capacitance matrices of a run, labelled with the terminals.
+
+        The terminal names are the ones given to :meth:`add_terminal`, in the
+        order they were added, which is Palace's terminal order. When
+        ``unassigned_conductors`` is ``"floating"`` the unassigned nets follow,
+        named after the net.
+
+        Palace has no floating terminal, so floating conductors are solved as
+        terminals and removed here with a Schur complement (see
+        :meth:`~gsim.palace.capacitance.CapacitanceMatrices.eliminate`).
 
         Args:
-            output_dir: Directory containing mesh files
-            verbose: Print progress messages
+            results: The results dict that ``run()`` returns, the
+                ``PalaceTextResults`` that ``run_local()`` returns, or the
+                output directory of the simulation.
+            eliminate_floating: Remove the floating terminals from the
+                matrices. Pass False to see every solved terminal.
 
         Returns:
-            Dict mapping result filenames to local paths
+            The Maxwell and mutual capacitance matrices, with checks; see
+            :class:`~gsim.palace.capacitance.CapacitanceMatrices`.
 
-        Raises:
-            NotImplementedError: Electrostatic is not yet fully implemented
+        Example:
+            >>> cap = sim.load_capacitance(sim.run())
+            >>> cap.between("T1", "T2")  # plate to plate, in F
+            >>> cap.to_ground("T1")  # to the substrate, in F
+            >>> cap.pairs()  # every capacitance as a table
+            >>> assert not cap.problems()
         """
-        raise NotImplementedError(
-            "Electrostatic simulation is not yet fully implemented on cloud. "
-            "Use DrivenSim for S-parameter extraction."
-        )
+        names, floating = self._terminal_labels()
+        matrices = load_capacitance(results, terminal_names=names)
+        if eliminate_floating and floating:
+            matrices = matrices.eliminate(floating)
+        return matrices
 
 
 __all__ = ["ElectrostaticSim"]

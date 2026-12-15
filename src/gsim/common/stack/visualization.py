@@ -7,11 +7,12 @@ thicknesses, and layer numbers.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import plotly.graph_objects as go
-from gdsfactory.technology import LayerLevel
 from gdsfactory.technology import LayerStack as GfLayerStack
+
+from gsim.common.stack._layer_utils import classify_layer_type, get_gds_layer_tuple
+from gsim.common.stack.extractor import Layer, LayerStack
 
 
 @dataclass
@@ -27,57 +28,16 @@ class StackLayer:
     layer_type: str = "conductor"  # conductor, via, dielectric, substrate
 
 
-def _get_gds_layer_number(layer_level: LayerLevel) -> int | None:
-    """Extract GDS layer number from LayerLevel."""
-    layer: Any = layer_level.layer
+def parse_layer_stack(layer_stack: GfLayerStack | LayerStack) -> list[StackLayer]:
+    """Parse a gdsfactory or gsim LayerStack into a list of StackLayer objects.
 
-    # Handle tuple
-    if isinstance(layer, tuple):
-        return int(layer[0])
-
-    # Handle int
-    if isinstance(layer, int):
-        return int(layer)
-
-    # Handle LogicalLayer or enum with nested layer
-    if hasattr(layer, "layer"):
-        inner = layer.layer
-        if hasattr(inner, "layer"):
-            return int(inner.layer)  # type: ignore[arg-type]
-        if isinstance(inner, int):
-            return int(inner)
-
-    # Handle enum with value
-    if hasattr(layer, "value"):
-        if isinstance(layer.value, tuple):
-            return int(layer.value[0])  # type: ignore[arg-type]
-        return int(layer.value)  # type: ignore[arg-type]
-
-    return None
-
-
-def _classify_layer(name: str) -> str:
-    """Classify layer type based on name."""
-    name_lower = name.lower()
-
-    if "via" in name_lower or "cont" in name_lower:
-        return "via"
-    if "substrate" in name_lower or name_lower == "sub":
-        return "substrate"
-    if any(
-        m in name_lower
-        for m in ["metal", "topmetal", "m1", "m2", "m3", "m4", "m5", "poly", "active"]
-    ):
-        return "conductor"
-
-    return "dielectric"
-
-
-def parse_layer_stack(layer_stack: GfLayerStack) -> list[StackLayer]:
-    """Parse a gdsfactory LayerStack into a list of StackLayer objects.
+    A gsim ``LayerStack`` (``gsim.common.stack.extractor.LayerStack``, what
+    ``sim.stack`` holds) is read as is: each layer keeps its own ``zmin``,
+    ``zmax``, ``layer_type`` and ``gds_layer``. For a gdsfactory ``LayerStack``
+    the layer type is classified from the layer name.
 
     Args:
-        layer_stack: gdsfactory LayerStack object
+        layer_stack: gdsfactory or gsim LayerStack object
 
     Returns:
         List of StackLayer objects sorted by zmin (ascending)
@@ -85,12 +45,27 @@ def parse_layer_stack(layer_stack: GfLayerStack) -> list[StackLayer]:
     layers = []
 
     for name, level in layer_stack.layers.items():
+        if isinstance(level, Layer):
+            layers.append(
+                StackLayer(
+                    name=name,
+                    zmin=level.zmin,
+                    zmax=level.zmax,
+                    thickness=level.thickness,
+                    material=level.material or None,
+                    gds_layer=level.gds_layer[0],
+                    layer_type=level.layer_type,
+                )
+            )
+            continue
+
         zmin = level.zmin if level.zmin is not None else 0.0
         thickness = level.thickness if level.thickness is not None else 0.0
         zmax = zmin + thickness
-        material = level.material if level.material else None
-        gds_layer = _get_gds_layer_number(level)
-        layer_type = _classify_layer(name)
+        material = level.material or None
+        tup = get_gds_layer_tuple(level)
+        gds_layer = tup[0] if tup else None
+        layer_type = classify_layer_type(name)
 
         layers.append(
             StackLayer(
@@ -185,7 +160,7 @@ def print_stack(pdk) -> str:
     # Title
     title = "Layer Stack"
     lines.append(f"  Z (um){title:^{width + 10}}")
-    lines.append("  " + "─" * (width + 18))
+    lines.append("  " + "-" * (width + 18))
 
     # Sort metal layers by zmax descending for top-down drawing
     metal_layers_sorted = sorted(
@@ -195,7 +170,7 @@ def print_stack(pdk) -> str:
     # Draw top border
     if metal_layers_sorted:
         first_layer = metal_layers_sorted[0]
-        lines.append(f"{first_layer.zmax:7.2f} ┌{'─' * box_width}┐")
+        lines.append(f"{first_layer.zmax:7.2f} +{'-' * box_width}+")
 
     # Draw each metal layer from top to bottom
     for _i, layer in enumerate(metal_layers_sorted):
@@ -211,11 +186,11 @@ def print_stack(pdk) -> str:
         info_part = f"{thickness_str:>10}  {layer_str:<10}"
         content = f"{name_part}{info_part}"
 
-        lines.append(f"{'':>8}│{content:^{box_width}}│")
-        lines.append(f"{layer.zmin:7.2f} ├{'─' * box_width}┤")
+        lines.append(f"{'':>8}|{content:^{box_width}}|")
+        lines.append(f"{layer.zmin:7.2f} +{'-' * box_width}+")
 
     # Dielectric/oxide region
-    lines.append(f"{'':>8}│{'(dielectric / oxide)':^{box_width}}│")
+    lines.append(f"{'':>8}|{'(dielectric / oxide)':^{box_width}}|")
 
     # Active layers (active, poly)
     if active_layers:
@@ -224,31 +199,31 @@ def print_stack(pdk) -> str:
         )
         z_top = max(layer.zmax for layer in active_layers)
         third = box_width // 3
-        tail = "─" * (box_width - 2 * third - 2)
-        lines.append(f"{z_top:7.2f} ├{'─' * third}┬{'─' * third}┬{tail}┤")
+        tail = "-" * (box_width - 2 * third - 2)
+        lines.append(f"{z_top:7.2f} +{'-' * third}+{'-' * third}+{tail}+")
 
         names = "   ".join(layer.name.capitalize() for layer in active_sorted[:2])
         gds_layers = ", ".join(
             str(layer.gds_layer) for layer in active_sorted[:2] if layer.gds_layer
         )
         content = f"{names}  ~{active_sorted[0].thickness:.1f} um  Layer {gds_layers}"
-        lines.append(f"{'':>8}│{content:^{box_width}}│")
-        lines.append(f"{0.00:7.2f} ├{'─' * third}┴{'─' * third}┴{tail}┤")
+        lines.append(f"{'':>8}|{content:^{box_width}}|")
+        lines.append(f"{0.00:7.2f} +{'-' * third}+{'-' * third}+{tail}+")
     else:
-        lines.append(f"{0.00:7.2f} ├{'─' * box_width}┤")
+        lines.append(f"{0.00:7.2f} +{'-' * box_width}+")
 
     # Substrate
     if substrate_layer:
-        lines.append(f"{'':>8}│{'':^{box_width}}│")
-        lines.append(f"{'':>8}│{'Substrate (Si)':^{box_width}}│")
+        lines.append(f"{'':>8}|{'':^{box_width}}|")
+        lines.append(f"{'':>8}|{'Substrate (Si)':^{box_width}}|")
         sub_thickness = f"{abs(substrate_layer.thickness):.0f} um"
-        lines.append(f"{'':>8}│{sub_thickness:^{box_width}}│")
-        lines.append(f"{'':>8}│{'':^{box_width}}│")
-        lines.append(f"{substrate_layer.zmin:7.0f} └{'─' * box_width}┘")
+        lines.append(f"{'':>8}|{sub_thickness:^{box_width}}|")
+        lines.append(f"{'':>8}|{'':^{box_width}}|")
+        lines.append(f"{substrate_layer.zmin:7.0f} +{'-' * box_width}+")
     else:
-        lines.append(f"{'':>8}└{'─' * box_width}┘")
+        lines.append(f"{'':>8}+{'-' * box_width}+")
 
-    lines.append("  " + "─" * (width + 18))
+    lines.append("  " + "-" * (width + 18))
 
     result = "\n".join(lines)
     return result

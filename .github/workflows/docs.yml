@@ -1,89 +1,206 @@
 name: Docs
-
 on:
   push:
-    branches:
-      - main
-    tags:
-      - "[0-9]+.[0-9]+.[0-9]+"
+    branches: [main]
   pull_request:
-
+  workflow_dispatch:
+    inputs:
+      fresh_inductor:
+        description: Run all three inductor simulations without cached results
+        type: boolean
+        default: false
+permissions:
+  contents: read
 env:
-  GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
-
+  PLOTLY_RENDERER: notebook_connected
+  PYVISTA_JUPYTER_BACKEND: static
+  PYVISTA_OFF_SCREEN: "true"
 jobs:
-  run-notebooks:
+  discover-notebooks:
+    name: Discover docs notebooks
+    if: >-
+      github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    outputs:
+      notebooks: ${{ steps.notebooks.outputs.notebooks }}
+      run_all: ${{ steps.changed-notebooks.outputs.run_all }}
+      changed_notebooks: ${{ steps.changed-notebooks.outputs.notebooks }}
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
-      - name: Install UV
-        uses: astral-sh/setup-uv@v5
-      - name: Install Just
-        uses: taiki-e/install-action@just
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libosmesa6 xvfb
-      - name: Create environment
-        run: just dev
-      - name: Create ipykernel
-        run: uv run --no-sync python -m ipykernel install --user --name gsim
-      - name: Run notebooks
-        run: |
-          for nb in $(find nbs -name "*.ipynb" -not -path "*/.ipynb_checkpoints/*" | sort); do
-            dir=$(dirname "$nb")
-            filename=$(basename "$nb")
-            (cd "$dir" && xvfb-run -a uv run --no-sync papermill "$filename" "$filename" -k gsim)
-          done
-      - name: Upload executed notebooks
-        uses: actions/upload-artifact@v4
-        with:
-          name: nbs
-          path: nbs
-          retention-days: 1
-
+    - name: Checkout repo
+      uses: actions/checkout@v6
+    - name: Install UV
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      with:
+        prune-cache: true
+    - name: List published notebooks
+      id: notebooks
+      env:
+        FRESH_INDUCTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh_inductor }}
+      run: |
+        if [[ "$FRESH_INDUCTOR" == "true" ]]; then
+          echo 'notebooks=["nbs/palace_inductor.ipynb"]' >> "$GITHUB_OUTPUT"
+        else
+          echo "notebooks=$(uv run python scripts/list_docs_notebooks.py --json)" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Detect changed notebooks
+      if: github.event_name == 'pull_request'
+      id: changed-notebooks
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        changed_files=$(gh pr diff "${{ github.event.pull_request.number }}" --name-only)
+        execution_inputs=$(printf '%s\n' "$changed_files" | grep -vE '^scripts/execute_paper_examples\.py$' || true)
+        run_all=false
+        if grep -qxE 'pyproject\.toml|uv\.lock|src/.+|scripts/.+' <<< "$execution_inputs"; then
+          run_all=true
+          echo "Project code or dependencies changed; all notebooks will be executed"
+        fi
+        echo "run_all=${run_all}" >> "$GITHUB_OUTPUT"
+        changed=$(printf '%s\n' "$changed_files" | grep -E '^nbs/[^/]*\.ipynb$' | grep -v '^nbs/_' || true)
+        if grep -qE '^scripts/execute_paper_examples\.py$|^nbs/data/paper_examples/' <<< "$changed_files"; then
+          changed=$(printf '%s\n' "$changed" nbs/fdtd_lu_broadband_coupler.ipynb nbs/fdtd_sattari_suspended_coupler.ipynb nbs/fdtd_romero_visible_mmi.ipynb nbs/fdtd_sacher_visible_mmi.ipynb)
+        fi
+        echo "notebooks=$(printf '%s\n' "$changed" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')" >> "$GITHUB_OUTPUT"
+        echo "Changed notebooks: ${changed:-none}"
+  execute-notebooks:
+    name: Execute ${{ matrix.notebook }}
+    needs: discover-notebooks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        notebook: ${{ fromJSON(needs.discover-notebooks.outputs.notebooks) }}
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v6
+    - name: Install system dependencies
+      run: >-
+        bash .github/scripts/install-system-deps.sh libglu1-mesa libegl1 libgl1 libosmesa6 libxrender1 libxcursor1 libxft2 libxinerama1 xvfb
+    - name: Install UV
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      with:
+        prune-cache: true
+    - name: Create environment
+      env:
+        NOTEBOOK: ${{ matrix.notebook }}
+      run: |
+        uv sync --no-default-groups --group docs
+        case "$NOTEBOOK" in
+          nbs/thermal_*.ipynb)
+            uv sync --no-default-groups --group docs --extra femwell
+            ;;
+          nbs/palace_qpdk_*.ipynb)
+            uv sync --no-default-groups --group docs --extra qpdk
+            ;;
+          nbs/palace_bj2012_electrode.ipynb|nbs/palace_bj2012_electrode_details.ipynb)
+            uv sync --no-default-groups --group docs --extra femwell
+            ;;
+          nbs/palace_inductor.ipynb)
+            uv sync --no-default-groups --group docs --group palace-inductor
+            ;;
+          nbs/palace_*.ipynb)
+            uv pip install ihp-gdsfactory==2.0.1
+            ;;
+          nbs/tcad_twmzm.ipynb|nbs/tcad_bj2012_modulator.ipynb|nbs/tcad_bj2012_modulator_details.ipynb)
+            uv sync --no-default-groups --group docs --extra tcad --extra femwell
+            ;;
+          nbs/tcad_*.ipynb)
+            uv sync --no-default-groups --group docs --extra tcad
+            ;;
+        esac
+        uv pip check
+        uv run --no-sync python -m ipykernel install --user --name gsim --display-name gsim
+    - name: Check SVG figure output
+      if: >-
+        github.event_name != 'pull_request' || needs.discover-notebooks.outputs.run_all == 'true' || contains(fromJSON(needs.discover-notebooks.outputs.changed_notebooks), matrix.notebook)
+      env:
+        IPYTHONDIR: ${{ github.workspace }}/scripts/ipython
+      run: uv run --no-sync python scripts/check_inline_svg.py gsim
+    - name: Execute notebook
+      timeout-minutes: 100
+      if: >-
+        github.event_name != 'pull_request' || needs.discover-notebooks.outputs.run_all == 'true' || contains(fromJSON(needs.discover-notebooks.outputs.changed_notebooks), matrix.notebook)
+      env:
+        GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+        # Kernel config that exports matplotlib figures as SVG.
+        IPYTHONDIR: ${{ github.workspace }}/scripts/ipython
+        NOTEBOOK: ${{ matrix.notebook }}
+        FRESH_INDUCTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh_inductor }}
+      run: |
+        if [[ "$NOTEBOOK" =~ ^nbs/fdtd_(lu_broadband_coupler|sattari_suspended_coupler|romero_visible_mmi|sacher_visible_mmi)\.ipynb$ ]]; then
+          uv run --no-sync python scripts/execute_paper_examples.py "$NOTEBOOK"
+        elif [[ "$NOTEBOOK" == "nbs/palace_inductor.ipynb" && "$FRESH_INDUCTOR" == "true" ]]; then
+          uv run --no-sync papermill "$NOTEBOOK" "$NOTEBOOK" -k gsim -y 'check_cache: false'
+        else
+          uv run --no-sync papermill "$NOTEBOOK" "$NOTEBOOK" -k gsim
+        fi
+    - name: Strip absolute paths
+      env:
+        NOTEBOOK: ${{ matrix.notebook }}
+      run: uv run --no-sync python scripts/strip_notebook_paths.py "$NOTEBOOK"
+    - name: Convert notebook to Markdown
+      env:
+        NOTEBOOK: ${{ matrix.notebook }}
+      run: |
+        mkdir -p generated-docs
+        uv run --no-sync jupyter nbconvert --to markdown --embed-images "$NOTEBOOK" --output-dir generated-docs
+    - name: Upload generated docs
+      uses: actions/upload-artifact@v4
+      with:
+        name: notebook-docs-${{ strategy.job-index }}
+        path: generated-docs
+        retention-days: 1
   build:
-    name: Build Docs
+    name: Build docs
+    if: github.event_name != 'workflow_dispatch' || !inputs.fresh_inductor
+    needs: execute-notebooks
     runs-on: ubuntu-latest
-    needs: run-notebooks
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
-      - name: Install UV
-        uses: astral-sh/setup-uv@v5
-      - name: Install Just
-        uses: taiki-e/install-action@just
-      - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
-      - name: Install svgbob
-        run: cargo install svgbob_cli
-      - name: Create environment
-        run: just dev
-      - name: Download all notebook artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: nbs
-          path: nbs
-      - name: Build docs
-        run: |
-          just nbdocs
-          just docs
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-
+    - name: Checkout repo
+      uses: actions/checkout@v6
+    - name: Install system dependencies
+      run: bash .github/scripts/install-system-deps.sh libglu1-mesa libosmesa6 xvfb
+    - name: Install UV
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      with:
+        prune-cache: true
+    - name: Install Just
+      uses: taiki-e/install-action@just
+    - name: Install svgbob
+      run: cargo install svgbob_cli
+    - name: Create environment
+      run: uv sync --dev
+    - name: Download generated docs
+      uses: actions/download-artifact@v4
+      with:
+        pattern: notebook-docs-*
+        path: docs/nbs
+        merge-multiple: true
+    # Executed notebook markdown, kept past the 1-day notebook-docs-* artifacts
+    # so other documentation sites can reuse these pages without re-running
+    # the simulations.
+    - name: Upload executed notebook markdown
+      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      uses: actions/upload-artifact@v4
+      with:
+        name: notebooks-markdown
+        path: docs/nbs
+        if-no-files-found: error
+    - name: Build docs
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: just docs
+    - name: Upload Pages artifact
+      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      uses: actions/upload-pages-artifact@v3
+      with:
+        path: docs/site
   pages:
     name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     needs: build
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') && !contains(github.ref_name, 'post')))
     permissions:
       pages: write
       id-token: write
@@ -91,6 +208,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+    - name: Deploy to GitHub Pages
+      id: deployment
+      uses: actions/deploy-pages@v4

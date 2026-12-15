@@ -11,16 +11,25 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from gdsfactory.technology import LayerLevel
 from gdsfactory.technology import LayerStack as GfLayerStack
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+from gsim.common.materials.registry import get_project_material_cards
+from gsim.common.stack._layer_utils import (
+    classify_layer_type,
+    get_gds_layer_tuple,
+    has_boolean_layer,
+)
 from gsim.common.stack.materials import (
     MATERIALS_DB,
     get_material_properties,
 )
+from gsim.common.stack.rf_materials import constant_rf_properties
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SUBSTRATE_THICKNESS = 2.0
+"""Depth below ``z=0`` (um) used when ``substrate_thickness`` is not given."""
 
 
 class Layer(BaseModel):
@@ -35,7 +44,29 @@ class Layer(BaseModel):
     thickness: float  # um
     material: str
     layer_type: Literal["conductor", "via", "dielectric", "substrate"]
+    sidewall_angle: float = 0.0  # degrees
     mesh_resolution: str | float = "medium"
+    mesh_order: int | None = None
+
+    # The PDK LayerLevel of a level whose layer is a boolean expression (e.g.
+    # ``WG - DEEP_ETCH``); ``gds_layer`` then holds only one leaf of it. Kept
+    # out of the serialized stack (YAML, ``model_dump``): a stack read back
+    # from YAML has plain layers.
+    _derived_source: Any = PrivateAttr(default=None)
+
+    @property
+    def derived_source(self) -> Any | None:
+        """The PDK ``LayerLevel`` whose boolean layer defines this level.
+
+        ``None`` for a level drawn on a single GDS layer. The Palace mesher
+        evaluates the expression on the component instead of reading the raw
+        polygons of ``gds_layer``.
+        """
+        return self._derived_source
+
+    def set_derived_source(self, level: Any | None) -> None:
+        """Remember the PDK level whose boolean layer defines this level."""
+        self._derived_source = level
 
     def get_mesh_size(self, base_size: float = 1.0) -> float:
         """Get mesh size in um for this layer.
@@ -58,7 +89,7 @@ class Layer(BaseModel):
 
     def to_dict(self) -> dict:
         """Convert to dictionary for YAML output."""
-        return {
+        d = {
             "gds_layer": list(self.gds_layer),
             "zmin": round(self.zmin, 4),
             "zmax": round(self.zmax, 4),
@@ -67,6 +98,11 @@ class Layer(BaseModel):
             "type": self.layer_type,
             "mesh_resolution": self.mesh_resolution,
         }
+        if self.sidewall_angle != 0.0:
+            d["sidewall_angle"] = self.sidewall_angle
+        if self.mesh_order is not None:
+            d["mesh_order"] = self.mesh_order
+        return d
 
 
 class ValidationResult(BaseModel):
@@ -77,11 +113,15 @@ class ValidationResult(BaseModel):
     valid: bool
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    info: list[str] = Field(default_factory=list)
+    """Informational notes (e.g. the active settings); not problems."""
 
     def __bool__(self) -> bool:
+        """Returns True if the validation passed, False otherwise."""
         return self.valid
 
     def __str__(self) -> str:
+        """Returns a formatted string representation of the validation results."""
         lines = []
         if self.valid:
             lines.append("Stack validation: PASSED")
@@ -93,6 +133,9 @@ class ValidationResult(BaseModel):
         if self.warnings:
             lines.append("Warnings:")
             lines.extend([f"  - {w}" for w in self.warnings])
+        if self.info:
+            lines.append("Info:")
+            lines.extend([f"  - {i}" for i in self.info])
         return "\n".join(lines)
 
 
@@ -107,6 +150,67 @@ class LayerStack(BaseModel):
     materials: dict[str, dict] = Field(default_factory=dict)
     dielectrics: list[dict] = Field(default_factory=list)
     simulation: dict = Field(default_factory=dict)
+
+    # Substrate layers of the source PDK stack that ``extract_layer_stack`` left
+    # out because ``include_substrate=False``. Informational only: not part of
+    # the serialized stack, so YAML output and solver inputs are unaffected.
+    _omitted_substrate_layers: list[dict] = PrivateAttr(default_factory=list)
+
+    @property
+    def omitted_substrate_layers(self) -> list[dict]:
+        """Substrate layers dropped from the stack (``include_substrate=False``).
+
+        Each entry has ``name``, ``material``, ``zmin``, ``zmax`` and
+        ``thickness`` (um). Empty when the substrate was included or the
+        source stack had none.
+        """
+        return list(self._omitted_substrate_layers)
+
+    def record_omitted_substrate_layers(self, layers: list[dict]) -> None:
+        """Remember substrate layers left out of the stack (informational)."""
+        self._omitted_substrate_layers = list(layers)
+
+    @classmethod
+    def from_layer_list(cls, layerList: list[Layer]) -> LayerStack:
+        """Build a LayerStack from a list of Layer objects.
+
+        Args:
+            layerList: List of Layer definitions to include in the stack.
+
+        Returns:
+            A LayerStack with layers/materials/dielectrics assembled from `layerList`.
+
+        Raises:
+            ValueError: If `layerList` is None or empty.
+        """
+        if not layerList:
+            raise ValueError("None or empty layer list")
+        # Build Layer dict
+        layer_dict = {}
+        for layer in layerList:
+            if layer.name in layer_dict:
+                raise ValueError(f"Duplicate layer name: {layer.name}")
+            layer_dict[layer.name] = layer
+        # Build materials dict
+        material_dict = {}
+        for layer in layerList:
+            material_dict[layer.material] = MATERIALS_DB[layer.material].to_dict()
+        # Build dielectric list
+        dielectric_list = []
+        for layer in layerList:
+            if layer.layer_type == "dielectric":
+                dielectric = {
+                    "name": layer.name,
+                    "zmin": layer.zmin,
+                    "zmax": layer.zmax,
+                    "material": layer.material,
+                }
+                dielectric_list.append(dielectric)
+        # Create layer stack and export to YAML
+        layer_stack = LayerStack(
+            layers=layer_dict, materials=material_dict, dielectrics=dielectric_list
+        )
+        return layer_stack
 
     def validate_stack(self, tolerance: float = 0.001) -> ValidationResult:
         """Validate the layer stack for simulation readiness.
@@ -206,12 +310,10 @@ class LayerStack(BaseModel):
                         f"zmax={z_max_dielectric:.4f}"
                     )
 
-        # 4. Check we have at least substrate, oxide, and air
+        # 4. Check commonly expected dielectric regions
         dielectric_names = {d["name"] for d in self.dielectrics}
         if "substrate" not in dielectric_names:
             warnings.append("No 'substrate' dielectric region defined")
-        if "air_box" not in dielectric_names:
-            warnings.append("No 'air_box' dielectric region defined")
 
         valid = len(errors) == 0
         return ValidationResult(valid=valid, errors=errors, warnings=warnings)
@@ -269,129 +371,120 @@ class LayerStack(BaseModel):
         if path:
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(yaml_str)
+            path.write_text(yaml_str, encoding="utf-8")
             logger.info("Stack written to: %s", path)
 
         return yaml_str
 
 
-def _get_gds_layer_tuple(layer_level: LayerLevel) -> tuple[int, int]:
-    """Extract GDS layer tuple from LayerLevel."""
-    layer: Any = layer_level.layer
-
-    if isinstance(layer, tuple):
-        return (int(layer[0]), int(layer[1]))
-
-    if isinstance(layer, int):
-        return (int(layer), 0)
-
-    if hasattr(layer, "layer"):
-        inner = layer.layer
-        if hasattr(inner, "layer") and hasattr(inner, "datatype"):
-            return (int(inner.layer), int(inner.datatype))  # type: ignore[arg-type]
-        if isinstance(inner, int):
-            datatype = getattr(layer, "datatype", 0)
-            return (int(inner), int(datatype) if datatype else 0)
-        if hasattr(inner, "layer"):
-            innermost = inner.layer
-            if isinstance(innermost, int):
-                datatype = getattr(inner, "datatype", 0)
-                return (int(innermost), int(datatype) if datatype else 0)
-
-    if hasattr(layer, "layer") and hasattr(layer, "datatype"):
-        return (int(layer.layer), int(layer.datatype))  # type: ignore[arg-type]
-
-    if hasattr(layer, "value"):
-        if isinstance(layer.value, tuple):
-            return (int(layer.value[0]), int(layer.value[1]))  # type: ignore[arg-type]
-        if isinstance(layer.value, int):
-            return (int(layer.value), 0)
-
-    if isinstance(layer, str):
-        if "/" in layer:
-            parts = layer.split("/")
-            return (int(parts[0]), int(parts[1]))
-        return (0, 0)
-
-    try:
-        return (int(layer), 0)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        logger.warning("Could not parse layer %s, using (0, 0)", layer)
-        return (0, 0)
-
-
-def _classify_layer_type(
-    layer_name: str, material: str
-) -> Literal["conductor", "via", "dielectric", "substrate"]:
-    """Classify a layer as conductor, via, dielectric, or substrate."""
-    name_lower = layer_name.lower()
-    material_lower = material.lower()
-
-    if "via" in name_lower:
-        return "via"
-
-    if any(
-        m in name_lower for m in ["metal", "topmetal", "m1", "m2", "m3", "m4", "m5"]
-    ):
-        return "conductor"
-
-    if "substrate" in name_lower or name_lower == "sub":
-        return "substrate"
-
-    props = get_material_properties(material)
-    if props:
-        if props.type == "conductor":
-            return "conductor"
-        if props.type == "semiconductor" and "substrate" in name_lower:
-            return "substrate"
-        if props.type == "dielectric":
-            return "dielectric"
-
-    if material_lower in ["aluminum", "copper", "tungsten", "gold", "al", "cu", "w"]:
-        return "conductor"
-
-    if "poly" in name_lower:
-        return "conductor"
-
-    return "dielectric"
-
-
 def extract_layer_stack(
     gf_layer_stack: GfLayerStack,
     pdk_name: str = "unknown",
-    substrate_thickness: float = 2.0,
-    air_above: float = 200.0,
+    substrate_thickness: float | None = None,
+    air_above: float = 0.0,
+    air_below: float = 0.0,
     boundary_margin: float = 30.0,
     include_substrate: bool = False,
+    add_oxide_dielectric: bool = True,
 ) -> LayerStack:
     """Extract layer stack from a gdsfactory LayerStack.
 
     Args:
         gf_layer_stack: gdsfactory LayerStack object
         pdk_name: Name of the PDK (for documentation)
-        substrate_thickness: Thickness of substrate in um (default: 2.0)
-        air_above: Height of air box above top metal in um (default: 200)
+        substrate_thickness: Depth below ``z=0`` (um), default 2.0 when
+            omitted. With ``include_substrate=False`` it is the depth of the
+            synthetic oxide fill (the bottom of the stack), and the PDK's
+            substrate layer is left out of the stack altogether (see
+            ``include_substrate``). That needs ``add_oxide_dielectric=True``:
+            with ``add_oxide_dielectric=False`` nothing is built from it, the
+            stack bottom comes from the PDK's dielectric layers, and a
+            warning is logged when the value was given explicitly. With
+            ``include_substrate=True`` it is the thickness of the silicon
+            substrate; for a stack with shaped (photonic) dielectrics it can
+            only deepen the PDK's substrate, never make it shallower. A
+            warning is logged when the value (or the 2.0 um default) and the
+            PDK's substrate layer disagree.
+        air_above: Height of air box above top dielectric in um (default: 0.0)
+        air_below: Height of air box below substrate/oxide in um (default: 0.0)
         boundary_margin: Lateral margin from GDS bbox in um (default: 30)
-        include_substrate: Whether to include lossy substrate (default: False)
+        include_substrate: Whether to include lossy substrate (default: False).
+            When False, the PDK's substrate layer (and its thickness) does not
+            enter the stack: changing the Si thickness in the PDK stack changes
+            nothing. The omitted layers are listed in
+            :attr:`LayerStack.omitted_substrate_layers`.
+        add_oxide_dielectric: Add synthetic oxide background dielectric region.
+            Set False to rely on dielectric regions/layers provided by the PDK.
+            The oxide fill is what carries ``substrate_thickness`` when the
+            substrate is omitted, so with ``include_substrate=False`` the
+            bottom of the stack then comes from the PDK's layers instead.
 
     Returns:
         LayerStack object for Palace simulation
     """
+    # Auto-detect: if the PDK has dielectric layers on real GDS layers
+    # (not substrate layer 999), it's a photonic stack and the BOX
+    # should be preserved as SiO2 rather than merged into the substrate.
+    has_patterned_dielectrics = False
+    explicit_substrate_thickness = substrate_thickness is not None
+    if substrate_thickness is None:
+        substrate_thickness = DEFAULT_SUBSTRATE_THICKNESS
     stack = LayerStack(pdk_name=pdk_name)
+    omitted_substrate_layers: list[dict] = []
 
     z_min_overall = float("inf")
     z_max_overall = float("-inf")
+    z_max_conductor = float("-inf")
+    passivation_ranges: list[tuple[float, float, str]] = []
+    dielectric_layers: list[tuple[float, float, str, str]] = []
     materials_used: set[str] = set()
+    # Track dielectric layers on real GDS layers (not placeholder 999).
+    # If any exist, the PDK has patterned dielectric geometry (photonic
+    # stack) and the BOX should be preserved as SiO2.
+    _substrate_gds_layers: set[int] = set()
+
+    def _looks_like_passivation(layer_name: str, material_name: str) -> bool:
+        """Heuristic to detect top passivation layers from PDK stacks."""
+        lname = layer_name.strip().lower()
+        mname = material_name.strip().lower()
+        if "passiv" in lname or "nitride" in lname:  # codespell:ignore passiv
+            return True
+
+        if mname in {"passive", "sin", "si3n4", "silicon_nitride"}:
+            return True
+
+        return "nitride" in mname
+
+    # First pass: discover substrate GDS layers independent of ordering.
+    for layer_name, layer_level in gf_layer_stack.layers.items():
+        material = layer_level.material or "unknown"
+        gds_layer = get_gds_layer_tuple(layer_level) or (0, 0)
+        info = getattr(layer_level, "info", None) or {}
+        layer_type = info.get("layer_type") or classify_layer_type(layer_name, material)
+        if layer_type == "substrate":
+            _substrate_gds_layers.add(gds_layer[0])
 
     for layer_name, layer_level in gf_layer_stack.layers.items():
         zmin = layer_level.zmin if layer_level.zmin is not None else 0.0
         thickness = layer_level.thickness if layer_level.thickness is not None else 0.0
         zmax = zmin + thickness
-        material = layer_level.material if layer_level.material else "unknown"
-        gds_layer = _get_gds_layer_tuple(layer_level)
-        layer_type = _classify_layer_type(layer_name, material)
+        material = layer_level.material or "unknown"
+        gds_layer = get_gds_layer_tuple(layer_level) or (0, 0)
+        # Check for explicit layer_type in LayerLevel.info (PDK override)
+        info = getattr(layer_level, "info", None) or {}
+        layer_type = info.get("layer_type") or classify_layer_type(layer_name, material)
+        sidewall_angle = getattr(layer_level, "sidewall_angle", 0.0) or 0.0
 
         if layer_type == "substrate" and not include_substrate:
+            omitted_substrate_layers.append(
+                {
+                    "name": layer_name,
+                    "material": material,
+                    "zmin": zmin,
+                    "zmax": zmax,
+                    "thickness": thickness,
+                }
+            )
             continue
 
         layer = Layer(
@@ -402,7 +495,11 @@ def extract_layer_stack(
             thickness=thickness,
             material=material,
             layer_type=layer_type,
+            sidewall_angle=float(sidewall_angle),
         )
+
+        if has_boolean_layer(layer_level):
+            layer.set_derived_source(layer_level)
 
         stack.layers[layer_name] = layer
         materials_used.add(material)
@@ -410,6 +507,28 @@ def extract_layer_stack(
         if layer_type != "substrate":
             z_min_overall = min(z_min_overall, zmin)
             z_max_overall = max(z_max_overall, zmax)
+
+        if layer_type in {"conductor", "via"}:
+            z_max_conductor = max(z_max_conductor, zmax)
+        elif layer_type == "dielectric":
+            dielectric_layers.append((zmin, zmax, material, layer_name))
+            if _looks_like_passivation(layer_name, material):
+                passivation_ranges.append((zmin, zmax, material))
+
+            # Detect patterned dielectric layers: dielectric layers whose GDS
+            # layer is NOT a substrate placeholder (e.g., 999).
+            if gds_layer[0] not in _substrate_gds_layers:
+                has_patterned_dielectrics = True
+
+    if z_min_overall == float("inf"):
+        z_min_overall = 0.0
+    if z_max_overall == float("-inf"):
+        z_max_overall = 0.0
+    if z_max_conductor == float("-inf"):
+        z_max_conductor = z_max_overall
+
+    z_max_active = z_max_overall
+    z_max_conductor_active = z_max_conductor
 
     for material in materials_used:
         props = get_material_properties(material)
@@ -424,62 +543,353 @@ def extract_layer_stack(
     if "air" not in stack.materials:
         stack.materials["air"] = MATERIALS_DB["air"].to_dict()
 
-    if "SiO2" not in stack.materials:
-        stack.materials["SiO2"] = MATERIALS_DB["SiO2"].to_dict()
+    sorted_dielectric_layers = sorted(dielectric_layers, key=lambda d: d[0])
+
+    def _is_dielectric_material(material_name: str) -> bool:
+        props = get_material_properties(material_name)
+        if props is None:
+            return True
+        conductivity = props.conductivity
+        if isinstance(conductivity, list):
+            conductivity = conductivity[0] if conductivity else None
+
+        if conductivity is not None and conductivity >= 1e4:
+            return False
+
+        if props.permittivity is not None:
+            return True
+
+        return bool(props.dispersion_models)
+
+    # Choose a PDK-defined dielectric material for the bulk background slab.
+    # Prefer oxide-like non-passivation dielectrics when available so the
+    # background resembles the 3D stack cladding used in RF examples.
+    bulk_material = None
+    for _zmin, _zmax, material, layer_name in sorted_dielectric_layers:
+        if not _is_dielectric_material(material):
+            continue
+        if _looks_like_passivation(layer_name, material):
+            continue
+        if _is_oxide_like(material):
+            bulk_material = material
+            break
+
+    if bulk_material is None:
+        for _zmin, _zmax, material, layer_name in sorted_dielectric_layers:
+            if not _is_dielectric_material(material):
+                continue
+            if not _looks_like_passivation(layer_name, material):
+                if material.strip().lower() in {
+                    "si",
+                    "silicon",
+                    "ge",
+                    "germanium",
+                }:
+                    continue
+                bulk_material = material
+                break
+
+    if bulk_material is None:
+        for _zmin, _zmax, material, _layer_name in sorted_dielectric_layers:
+            if _is_dielectric_material(material) and _is_oxide_like(material):
+                bulk_material = material
+                break
+
+    if bulk_material is None and sorted_dielectric_layers:
+        for _zmin, _zmax, material, _layer_name in sorted_dielectric_layers:
+            # Silicon/Ge layers can be classified as dielectrics for geometry
+            # purposes, but they are not a suitable blanket cladding.  If a
+            # PDK has no oxide-like layer, use the explicit SiO2 fallback
+            # below rather than turning the synthetic BOX/cladding into Si.
+            if _is_dielectric_material(material) and material.strip().lower() not in {
+                "si",
+                "silicon",
+                "ge",
+                "germanium",
+            }:
+                bulk_material = material
+                break
+
+    if bulk_material is None:
+        # Rare fallback when a PDK stack defines no dielectric layers.
+        bulk_material = "SiO2"
 
     if include_substrate:
-        stack.dielectrics.append(
-            {
-                "name": "substrate",
-                "zmin": -substrate_thickness,
-                "zmax": 0.0,
-                "material": "silicon",
-            }
-        )
+        if has_patterned_dielectrics:
+            # With shaped dielectrics (photonic mode): respect the PDK's
+            # actual layer z-ranges so the BOX stays as SiO2 rather than
+            # being merged into the substrate. Build dielectrics from the
+            # PDK's substrate + box layer z-ranges.
+            substrate_zmin = None
+            substrate_zmax = None
+            box_zmin = None
+            box_zmax = None
+            for layer in stack.layers.values():
+                if layer.layer_type == "substrate":
+                    substrate_zmin = min(
+                        layer.zmin,
+                        substrate_zmin if substrate_zmin is not None else layer.zmin,
+                    )
+                    substrate_zmax = max(
+                        layer.zmax,
+                        substrate_zmax if substrate_zmax is not None else layer.zmax,
+                    )
+                # BOX detection: dielectric layers below z=0 on the WAFER GDS
+                # layer that are SiO2-like (covers the buried oxide in SOI)
+                if (
+                    layer.layer_type == "dielectric"
+                    and layer.zmax <= 0.0 + 1e-6
+                    and _is_oxide_like(layer.material)
+                ):
+                    box_zmin = min(
+                        layer.zmin, box_zmin if box_zmin is not None else layer.zmin
+                    )
+                    box_zmax = max(
+                        layer.zmax, box_zmax if box_zmax is not None else layer.zmax
+                    )
+
+            # Extend substrate below the PDK's substrate z-range
+            if substrate_zmin is not None:
+                sub_zmin = min(substrate_zmin, -substrate_thickness)
+                if explicit_substrate_thickness and (
+                    -substrate_thickness > substrate_zmin + 1e-9
+                ):
+                    logger.warning(
+                        "substrate_thickness=%g um is shallower than the stack's "
+                        "substrate (bottom at z=%g um); the substrate keeps the "
+                        "stack's depth, substrate_thickness can only deepen it.",
+                        substrate_thickness,
+                        substrate_zmin,
+                    )
+            else:
+                sub_zmin = -substrate_thickness
+
+            # Substrate silicon: from extended bottom to BOX bottom (or 0)
+            if box_zmin is not None:
+                box_zmax_value = box_zmax if box_zmax is not None else 0.0
+                stack.dielectrics.append(
+                    {
+                        "name": "substrate",
+                        "zmin": sub_zmin,
+                        "zmax": box_zmin,
+                        "material": "silicon",
+                    }
+                )
+                # BOX (buried oxide): from BOX bottom to BOX top (or 0)
+                stack.dielectrics.append(
+                    {
+                        "name": "box",
+                        "zmin": box_zmin,
+                        "zmax": box_zmax_value,
+                        "material": "SiO2",
+                    }
+                )
+                oxide_zmin = box_zmax_value
+            else:
+                # No BOX layer detected: use legacy behavior
+                stack.dielectrics.append(
+                    {
+                        "name": "substrate",
+                        "zmin": sub_zmin,
+                        "zmax": 0.0,
+                        "material": "silicon",
+                    }
+                )
+                oxide_zmin = 0.0
+        else:
+            # RF mode: single silicon substrate box (legacy). Its depth is
+            # substrate_thickness; the PDK's own substrate layer is not used.
+            stack_substrate_zmin = min(
+                (
+                    layer.zmin
+                    for layer in stack.layers.values()
+                    if layer.layer_type == "substrate"
+                ),
+                default=None,
+            )
+            if (
+                not explicit_substrate_thickness
+                and stack_substrate_zmin is not None
+                and stack_substrate_zmin < -substrate_thickness - 1e-9
+            ):
+                logger.warning(
+                    "include_substrate=True builds a %g um silicon substrate "
+                    "(the default substrate_thickness), but the stack's "
+                    "substrate layer reaches z=%g um. The stack's substrate "
+                    "thickness is not used here; pass substrate_thickness=%g "
+                    "to mesh the full substrate.",
+                    substrate_thickness,
+                    stack_substrate_zmin,
+                    -stack_substrate_zmin,
+                )
+            stack.dielectrics.append(
+                {
+                    "name": "substrate",
+                    "zmin": -substrate_thickness,
+                    "zmax": 0.0,
+                    "material": "silicon",
+                }
+            )
+            oxide_zmin = 0.0
         if "silicon" not in stack.materials:
             stack.materials["silicon"] = MATERIALS_DB["silicon"].to_dict()
-        oxide_zmin = 0.0
     else:
         oxide_zmin = -substrate_thickness
 
-    stack.dielectrics.append(
-        {
-            "name": "oxide",
-            "zmin": oxide_zmin,
-            "zmax": z_max_overall,
-            "material": "SiO2",
-        }
+    # Prefer explicit PDK passivation placement (e.g. IHP passivation layer).
+    # No synthetic passivation is added when the PDK does not define one.
+    passivation_candidates: list[tuple[float, float, str]] = []
+    for zmin, zmax, material in passivation_ranges:
+        if zmax <= z_max_conductor_active + 1e-9:
+            continue
+        clipped_zmin = max(zmin, z_max_conductor_active)
+        clipped_zmax = min(zmax, z_max_active)
+        if clipped_zmax > clipped_zmin + 1e-9:
+            passivation_candidates.append((clipped_zmin, clipped_zmax, material))
+
+    if passivation_candidates:
+        passive_zmin = min(zmin for zmin, _, _ in passivation_candidates)
+        passive_zmax = max(zmax for _, zmax, _ in passivation_candidates)
+        # Use the material from the lowest passivation segment.
+        passivation_material = min(passivation_candidates, key=lambda item: item[0])[2]
+    else:
+        passive_zmin = None
+        passive_zmax = None
+        passivation_material = None
+
+    def _ensure_material_defined(material_name: str) -> None:
+        if material_name in stack.materials:
+            return
+        props = get_material_properties(material_name)
+        if props:
+            stack.materials[material_name] = props.to_dict()
+        else:
+            stack.materials[material_name] = {
+                "type": "unknown",
+                "note": "Material not in database, please add properties manually",
+            }
+
+    _ensure_material_defined(bulk_material)
+
+    if passivation_material is not None:
+        _ensure_material_defined(passivation_material)
+
+    oxide_zmax = (
+        z_max_active if passive_zmin is None else min(passive_zmin, z_max_active)
     )
 
-    passive_thickness = 0.4
-    stack.dielectrics.append(
-        {
-            "name": "passive",
-            "zmin": z_max_overall,
-            "zmax": z_max_overall + passive_thickness,
-            "material": "passive",
-        }
-    )
-    if "passive" not in stack.materials:
-        stack.materials["passive"] = MATERIALS_DB["passive"].to_dict()
+    top_of_stack = z_max_active
 
-    stack.dielectrics.append(
-        {
-            "name": "air_box",
-            "zmin": z_max_overall + passive_thickness,
-            "zmax": z_max_overall + passive_thickness + air_above,
-            "material": "air",
-        }
-    )
+    if add_oxide_dielectric and oxide_zmax > oxide_zmin + 1e-9:
+        stack.dielectrics.append(
+            {
+                "name": "oxide",
+                "zmin": oxide_zmin,
+                "zmax": oxide_zmax,
+                "material": bulk_material,
+            }
+        )
+        top_of_stack = oxide_zmax
 
+    if (
+        passivation_material is not None
+        and passive_zmin is not None
+        and passive_zmax is not None
+        and passive_zmax > passive_zmin + 1e-9
+    ):
+        stack.dielectrics.append(
+            {
+                "name": "passive",
+                "zmin": passive_zmin,
+                "zmax": passive_zmax,
+                "material": passivation_material,
+            }
+        )
+        top_of_stack = passive_zmax
+
+    if air_above > 0:
+        stack.dielectrics.append(
+            {
+                "name": "air_box",
+                "zmin": top_of_stack,
+                "zmax": top_of_stack + air_above,
+                "material": "air",
+            }
+        )
+
+    if air_below > 0:
+        stack.dielectrics.append(
+            {
+                "name": "air_box_bottom",
+                "zmin": -substrate_thickness - air_below,
+                "zmax": -substrate_thickness,
+                "material": "air",
+            }
+        )
+
+    if (
+        explicit_substrate_thickness
+        and not include_substrate
+        and not add_oxide_dielectric
+        and air_below <= 0
+    ):
+        # No oxide fill and no substrate: nothing is built at -substrate_thickness.
+        logger.warning(
+            "substrate_thickness=%g um has no effect with include_substrate=False "
+            "and add_oxide_dielectric=False: there is no oxide fill or substrate "
+            "to place at z=%g um. The stack bottom comes from the PDK's "
+            "dielectric layers (lowest at z=%g um), plus set_airbox(z_below=...). "
+            "Move it with z_below or the PDK layers, or use "
+            "add_oxide_dielectric=True / include_substrate=True so that "
+            "substrate_thickness is used.",
+            substrate_thickness,
+            -substrate_thickness,
+            _stack_bottom(stack),
+        )
+
+    stack.record_omitted_substrate_layers(omitted_substrate_layers)
     stack.simulation = {
         "boundary_margin": boundary_margin,
         "air_above": air_above,
+        "air_below": air_below,
         "substrate_thickness": substrate_thickness,
         "include_substrate": include_substrate,
+        "add_oxide_dielectric": add_oxide_dielectric,
     }
 
     return stack
+
+
+def _stack_bottom(stack: LayerStack) -> float:
+    """Lowest non-air dielectric z of *stack*, else the lowest layer z (um).
+
+    Mirrors how the Palace mesh resolves the bottom of the domain (before the
+    airbox ``z_below`` is added).
+    """
+    zs = [
+        float(d["zmin"])
+        for d in stack.dielectrics
+        if str(d.get("material", "")).lower() != "air"
+        and float(d["zmax"]) > float(d["zmin"])
+    ]
+    if not zs:
+        zs = [layer.zmin for layer in stack.layers.values()]
+    return min(zs) if zs else 0.0
+
+
+_OXIDE_NAMES = {"sio2", "oxide", "box", "buried_oxide", "si3n4", "nitride"}
+
+
+def _is_oxide_like(material: str) -> bool:
+    """Return True if *material* looks like an oxide/nitride dielectric."""
+    m = material.strip().lower()
+    if m in _OXIDE_NAMES:
+        return True
+    # Also check via MATERIAL_ALIASES resolution
+    from gsim.common.stack.materials import MATERIAL_ALIASES
+
+    canonical = MATERIAL_ALIASES.get(m, m)
+    return canonical.lower() in {"sio2", "si3n4"}
 
 
 def extract_from_pdk(
@@ -521,6 +931,14 @@ def extract_from_pdk(
         raise ValueError(f"Could not find layer stack in PDK: {pdk_module}")
 
     stack = extract_layer_stack(gf_layer_stack, pdk_name=pdk_name, **kwargs)
+
+    # PDK process values take precedence over generic bulk-material defaults.
+    cards = get_project_material_cards(pdk_module)
+    for material_name in stack.materials:
+        if (card := cards.get(material_name)) is not None:
+            properties = constant_rf_properties(card)
+            if properties is not None:
+                stack.materials[material_name] = properties
 
     if output_path:
         stack.to_yaml(output_path)

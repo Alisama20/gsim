@@ -6,30 +6,27 @@ simulations to extract S-parameters.
 
 from __future__ import annotations
 
-import logging
-import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import Field
 
-from gsim.common import Geometry, LayerStack
-from gsim.palace.base import PalaceSimMixin
+from gsim.palace.base import _PalaceSimBase
 from gsim.palace.models import (
     CPWPortConfig,
     DrivenConfig,
-    MaterialConfig,
-    MeshConfig,
-    NumericalConfig,
+    DrivenSolverConfig,
     PortConfig,
-    SimulationResult,
-    ValidationResult,
+    TwoTerminalPortConfig,
+    WavePortConfig,
 )
+from gsim.palace.models.solver import warn_legacy_solver_setting
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from gsim.palace.results import SParams
 
 
-class DrivenSim(PalaceSimMixin, BaseModel):
+class DrivenSim(_PalaceSimBase):
     """Frequency-domain driven simulation for S-parameter extraction.
 
     This class configures and runs driven simulations that sweep through
@@ -37,16 +34,19 @@ class DrivenSim(PalaceSimMixin, BaseModel):
     with shared Geometry and Stack components from gsim.common.
 
     Example:
-        >>> from gsim.palace import DrivenSim
+        >>> from gsim.palace import DrivenConfig, DrivenSim
         >>>
         >>> sim = DrivenSim()
         >>> sim.set_geometry(component)
-        >>> sim.set_stack(air_above=300.0)
-        >>> sim.add_cpw_port("P2", "P1", layer="topmetal2", length=5.0)
-        >>> sim.add_cpw_port("P3", "P4", layer="topmetal2", length=5.0)
-        >>> sim.set_driven(fmin=1e9, fmax=100e9, num_points=40)
-        >>> sim.mesh("./sim", preset="default")
-        >>> results = sim.simulate()
+        >>> sim.set_stack()
+        >>> sim.set_airbox(margin_x=120.0, margin_above=120.0, margin_below=20.0)
+        >>> sim.add_cpw_port("o1", layer="topmetal2", s_width=10, gap_width=6)
+        >>> sim.add_cpw_port("o2", layer="topmetal2", s_width=10, gap_width=6)
+        >>> sim.solver.driven = DrivenConfig(fmin=1e9, fmax=100e9, num_points=40)
+        >>> sim.set_output_dir("./sim")
+        >>> sim.mesh(preset="default")
+        >>> sp = sim.run()  # SParams
+        >>> sp.s21.db  # dB magnitude of S21 vs frequency
 
     Attributes:
         geometry: Wrapped gdsfactory Component (from common)
@@ -56,135 +56,83 @@ class DrivenSim(PalaceSimMixin, BaseModel):
         driven: Driven simulation configuration (frequencies, etc.)
         mesh: Mesh configuration
         materials: Material property overrides
-        numerical: Numerical solver configuration
+        solver: Grouped numerical and problem-specific solver configuration
     """
 
-    model_config = ConfigDict(
-        validate_assignment=True,
-        arbitrary_types_allowed=True,
-    )
-
-    # Composed objects (from common)
-    geometry: Geometry | None = None
-    stack: LayerStack | None = None
+    simulation_type: Literal["driven"] = "driven"
 
     # Port configurations
     ports: list[PortConfig] = Field(default_factory=list)
     cpw_ports: list[CPWPortConfig] = Field(default_factory=list)
+    wave_ports: list[WavePortConfig] = Field(default_factory=list)
+    two_terminal_ports: list[TwoTerminalPortConfig] = Field(default_factory=list)
+    terminals: None = None
 
-    # Driven simulation config
-    driven: DrivenConfig = Field(default_factory=DrivenConfig)
+    # None: absorbing, except PEC when the sim has wave ports (see _outer_wall).
+    absorbing_boundary: bool | None = None
+    metallic_boundaries: bool = False
 
-    # Mesh config
-    mesh_config: MeshConfig = Field(default_factory=MeshConfig.default)
+    solver: DrivenSolverConfig = Field(default_factory=DrivenSolverConfig)
 
-    # Material overrides and numerical config
-    materials: dict[str, MaterialConfig] = Field(default_factory=dict)
-    numerical: NumericalConfig = Field(default_factory=NumericalConfig)
+    # Legacy solver settings
 
-    # Stack configuration (stored as kwargs until resolved)
-    _stack_kwargs: dict[str, Any] = PrivateAttr(default_factory=dict)
+    @property
+    def driven(self) -> DrivenConfig:
+        """Deprecated alias for solver.driven, retaining the original type."""
+        warn_legacy_solver_setting("sim.driven", "sim.solver.driven")
+        return self.solver.driven
 
-    # Internal state
-    _output_dir: Path | None = PrivateAttr(default=None)
-    _configured_ports: bool = PrivateAttr(default=False)
-    _last_mesh_result: Any = PrivateAttr(default=None)
-    _last_ports: list = PrivateAttr(default_factory=list)
+    @driven.setter
+    def driven(self, value: DrivenConfig | dict[str, Any]) -> None:
+        """Replace driven settings through their deprecated top-level name."""
+        warn_legacy_solver_setting("sim.driven", "sim.solver.driven")
+        self._set_problem_settings("driven", value)
+
+    def _can_reuse_mesh(self) -> bool:
+        """Driven and eigenmode sims can share one mesh between them."""
+        return True
 
     # -------------------------------------------------------------------------
-    # Port methods
+    # Cloud run (narrowed return type)
     # -------------------------------------------------------------------------
 
-    def add_port(
+    def run(
         self,
-        name: str,
+        parent_dir: str | Path | None = None,
         *,
-        layer: str | None = None,
-        from_layer: str | None = None,
-        to_layer: str | None = None,
-        length: float | None = None,
-        impedance: float = 50.0,
-        excited: bool = True,
-        geometry: Literal["inplane", "via"] = "inplane",
-    ) -> None:
-        """Add a single-element lumped port.
+        verbose: Literal["quiet", "status", "full"] = "status",
+        wait: bool = True,
+        check_cache: bool = False,
+        poll_interval: float = 5.0,
+    ) -> SParams | str:
+        """Run the driven sim on GDSFactory+ cloud.
 
-        Args:
-            name: Port name (must match component port name)
-            layer: Target layer for inplane ports
-            from_layer: Bottom layer for via ports
-            to_layer: Top layer for via ports
-            length: Port extent along direction (um)
-            impedance: Port impedance (Ohms)
-            excited: Whether this port is excited
-            geometry: Port geometry type ("inplane" or "via")
+        Thin wrapper over :meth:`~gsim.common.cloud.CloudJobMixin.run` that narrows the
+        return type: the palace result parser always turns a completed
+        driven run (which has ``port-S.csv``) into an
+        :class:`~gsim.palace.results.SParams` object.
 
-        Example:
-            >>> sim.add_port("o1", layer="topmetal2", length=5.0)
-            >>> sim.add_port(
-            ...     "feed", from_layer="metal1", to_layer="topmetal2", geometry="via"
-            ... )
+        Returns:
+            :class:`SParams` when ``wait=True`` (the default), or the
+            ``job_id`` string when ``wait=False``.
         """
-        # Remove existing config for this port if any
-        self.ports = [p for p in self.ports if p.name != name]
+        from gsim.palace.results import SParams as _SParams
 
-        self.ports.append(
-            PortConfig(
-                name=name,
-                layer=layer,
-                from_layer=from_layer,
-                to_layer=to_layer,
-                length=length,
-                impedance=impedance,
-                excited=excited,
-                geometry=geometry,
-            )
+        result = super().run(
+            parent_dir,
+            verbose=verbose,
+            wait=wait,
+            check_cache=check_cache,
+            poll_interval=poll_interval,
         )
-
-    def add_cpw_port(
-        self,
-        upper: str,
-        lower: str,
-        *,
-        layer: str,
-        length: float,
-        impedance: float = 50.0,
-        excited: bool = True,
-        name: str | None = None,
-    ) -> None:
-        """Add a coplanar waveguide (CPW) port.
-
-        CPW ports consist of two elements (upper and lower gaps) that are
-        excited with opposite E-field directions to create the CPW mode.
-
-        Args:
-            upper: Name of the upper gap port on the component
-            lower: Name of the lower gap port on the component
-            layer: Target conductor layer (e.g., "topmetal2")
-            length: Port extent along direction (um)
-            impedance: Port impedance (Ohms)
-            excited: Whether this port is excited
-            name: Optional name for the CPW port (default: "cpw_{lower}")
-
-        Example:
-            >>> sim.add_cpw_port("P2", "P1", layer="topmetal2", length=5.0)
-        """
-        # Remove existing CPW port with same elements if any
-        self.cpw_ports = [
-            p for p in self.cpw_ports if not (p.upper == upper and p.lower == lower)
-        ]
-
-        self.cpw_ports.append(
-            CPWPortConfig(
-                upper=upper,
-                lower=lower,
-                layer=layer,
-                length=length,
-                impedance=impedance,
-                excited=excited,
-                name=name,
-            )
+        if isinstance(result, (_SParams, str)):
+            return result
+        msg = (
+            f"DrivenSim.run expected SParams (driven sweep with "
+            f"port-S.csv) but got {type(result).__name__}. "
+            "This usually means the cloud job did not produce S-params."
         )
+        raise RuntimeError(msg)
 
     # -------------------------------------------------------------------------
     # Driven configuration
@@ -193,543 +141,106 @@ class DrivenSim(PalaceSimMixin, BaseModel):
     def set_driven(
         self,
         *,
-        fmin: float = 1e9,
-        fmax: float = 100e9,
+        f: float | None = None,
+        fmin: float | None = None,
+        fmax: float | None = None,
         num_points: int = 40,
         scale: Literal["linear", "log"] = "linear",
         adaptive_tol: float = 0.02,
         adaptive_max_samples: int = 20,
+        circuit_synthesis: bool = False,
         compute_s_params: bool = True,
         reference_impedance: float = 50.0,
         excitation_port: str | None = None,
+        waveport_boundary: Literal["pec", "inherit"] = "inherit",
+        save_step: int = 0,
+        save_fields_at: list[float] | None = None,
+        save_freq: str | None = None,
     ) -> None:
         """Configure driven (frequency sweep) simulation.
 
         Args:
+            f: Single frequency in Hz (convenience). Sets both fmin and fmax
+                to this value with num_points=1. Ignored when both fmin and
+                fmax are explicitly provided.
             fmin: Minimum frequency in Hz
             fmax: Maximum frequency in Hz
             num_points: Number of frequency points
             scale: "linear" or "log" frequency spacing
-            adaptive_tol: Adaptive frequency tolerance (0 disables adaptive)
-            adaptive_max_samples: Max samples for adaptive refinement
+            adaptive_tol: Relative error tolerance (unitless fraction) for
+                adaptive frequency sampling. Palace builds a reduced-order
+                model from a few full solves and interpolates the rest.
+                0 = disabled (full solve at every point), 0.02 = 2% error
+                (fast default), 1e-3 = 0.1% (accurate), 1e-4 = publication
+                quality.
+            adaptive_max_samples: Maximum number of additional frequency
+                points that adaptive refinement may insert between the
+                points defined by fmin, fmax, and num_points.
+            circuit_synthesis: Enable Palace AC circuit synthesis
+                (AdaptiveCircuitSynthesis). Requires an adaptive sweep
+                (adaptive_tol > 0). Palace writes rom-*.csv files with the
+                synthesized L/R/C circuit matrices next to the S-parameters.
+                Requires Palace >= 0.17 (local runtime default is >= 0.18).
             compute_s_params: Compute S-parameters
             reference_impedance: Reference impedance for S-params (Ohms)
             excitation_port: Port to excite (None = first port)
+            waveport_boundary: Numeric port boundary policy. ``"inherit"``
+                (default since 0.11.0) keeps the conductivity, impedance and
+                absorbing conditions in the port eigenproblem, so the port
+                mode carries the same loss as the 3D line. ``"pec"``
+                approximates them as PEC there: about twice as fast, but the
+                port mode then mismatches the lossy line and adds a small
+                spurious reflection. It was the default before 0.11.0. Does
+                not change 3D boundaries.
+            save_step: Save fields every N frequency steps for ParaView
+                (0 = disabled)
+            save_fields_at: Specific frequencies (Hz) at which to save
+                fields for ParaView visualisation.
+            save_freq: Convenience shorthand for saving fields at a named
+                frequency.  ``"center"`` saves at ``(fmin + fmax) / 2``.
+                Appended to *save_fields_at* if both are given.
 
         Example:
+            >>> sim.set_driven(f=50e9)
             >>> sim.set_driven(fmin=1e9, fmax=100e9, num_points=40)
+            >>> sim.set_driven(fmin=1e9, fmax=100e9, save_freq="center")
         """
-        self.driven = DrivenConfig(
-            fmin=fmin,
-            fmax=fmax,
+        # Resolve f vs fmin/fmax: explicit fmin/fmax take precedence over f
+        if fmin is not None and fmax is not None:
+            eff_fmin = fmin
+            eff_fmax = fmax
+        elif f is not None:
+            eff_fmin = f
+            eff_fmax = f
+            num_points = 1
+        else:
+            eff_fmin = fmin if fmin is not None else 1e9
+            eff_fmax = fmax if fmax is not None else 100e9
+        fields_at: list[float] = list(save_fields_at or [])
+
+        if save_freq is not None:
+            if save_freq == "center":
+                fields_at.append((eff_fmin + eff_fmax) / 2)
+            else:
+                raise ValueError(
+                    f"Unknown save_freq value: {save_freq!r}. "
+                    "Supported values: 'center'."
+                )
+
+        self.solver.driven = DrivenConfig(
+            fmin=eff_fmin,
+            fmax=eff_fmax,
             num_points=num_points,
             scale=scale,
             adaptive_tol=adaptive_tol,
             adaptive_max_samples=adaptive_max_samples,
+            circuit_synthesis=circuit_synthesis,
             compute_s_params=compute_s_params,
             reference_impedance=reference_impedance,
             excitation_port=excitation_port,
-        )
-
-    # -------------------------------------------------------------------------
-    # Validation
-    # -------------------------------------------------------------------------
-
-    def validate_config(self) -> ValidationResult:
-        """Validate the simulation configuration.
-
-        Returns:
-            ValidationResult with validation status and messages
-        """
-        errors = []
-        warnings_list = []
-
-        # Check geometry
-        if self.geometry is None:
-            errors.append("No component set. Call set_geometry(component) first.")
-
-        # Check stack
-        if self.stack is None and not self._stack_kwargs:
-            warnings_list.append(
-                "No stack configured. Will use active PDK with defaults."
-            )
-
-        # Check ports
-        has_ports = bool(self.ports) or bool(self.cpw_ports)
-        if not has_ports:
-            warnings_list.append(
-                "No ports configured. Call add_port() or add_cpw_port()."
-            )
-        else:
-            # Validate port configurations
-            for port in self.ports:
-                if port.geometry == "inplane" and port.layer is None:
-                    errors.append(f"Port '{port.name}': inplane ports require 'layer'")
-                if port.geometry == "via" and (
-                    port.from_layer is None or port.to_layer is None
-                ):
-                    errors.append(
-                        f"Port '{port.name}': via ports require "
-                        "'from_layer' and 'to_layer'"
-                    )
-
-            # Validate CPW ports
-            errors.extend(
-                f"CPW port ({cpw.upper}, {cpw.lower}): 'layer' is required"
-                for cpw in self.cpw_ports
-                if not cpw.layer
-            )
-
-        # Validate excitation port if specified
-        if self.driven.excitation_port is not None:
-            port_names = [p.name for p in self.ports]
-            cpw_names = [cpw.effective_name for cpw in self.cpw_ports]
-            all_port_names = port_names + cpw_names
-            if self.driven.excitation_port not in all_port_names:
-                errors.append(
-                    f"Excitation port '{self.driven.excitation_port}' not found. "
-                    f"Available: {all_port_names}"
-                )
-
-        valid = len(errors) == 0
-        return ValidationResult(valid=valid, errors=errors, warnings=warnings_list)
-
-    # -------------------------------------------------------------------------
-    # Internal helpers
-    # -------------------------------------------------------------------------
-
-    def _configure_ports_on_component(self, stack: LayerStack) -> None:  # noqa: ARG002
-        """Configure ports on the component using legacy functions."""
-        from gsim.palace.ports import (
-            configure_cpw_port,
-            configure_inplane_port,
-            configure_via_port,
-        )
-
-        component = self.geometry.component if self.geometry else None
-        if component is None:
-            raise ValueError("No component set")
-
-        # Configure regular ports
-        for port_config in self.ports:
-            if port_config.name is None:
-                continue
-
-            # Find matching gdsfactory port
-            gf_port = None
-            for p in component.ports:
-                if p.name == port_config.name:
-                    gf_port = p
-                    break
-
-            if gf_port is None:
-                raise ValueError(
-                    f"Port '{port_config.name}' not found on component. "
-                    f"Available ports: {[p.name for p in component.ports]}"
-                )
-
-            if port_config.geometry == "inplane" and port_config.layer is not None:
-                configure_inplane_port(
-                    gf_port,
-                    layer=port_config.layer,
-                    length=port_config.length or gf_port.width,
-                    impedance=port_config.impedance,
-                    excited=port_config.excited,
-                )
-            elif port_config.geometry == "via" and (
-                port_config.from_layer is not None and port_config.to_layer is not None
-            ):
-                configure_via_port(
-                    gf_port,
-                    from_layer=port_config.from_layer,
-                    to_layer=port_config.to_layer,
-                    impedance=port_config.impedance,
-                    excited=port_config.excited,
-                )
-
-        # Configure CPW ports
-        for cpw_config in self.cpw_ports:
-            # Find upper port
-            port_upper = None
-            for p in component.ports:
-                if p.name == cpw_config.upper:
-                    port_upper = p
-                    break
-            if port_upper is None:
-                raise ValueError(
-                    f"CPW upper port '{cpw_config.upper}' not found. "
-                    f"Available: {[p.name for p in component.ports]}"
-                )
-
-            # Find lower port
-            port_lower = None
-            for p in component.ports:
-                if p.name == cpw_config.lower:
-                    port_lower = p
-                    break
-            if port_lower is None:
-                raise ValueError(
-                    f"CPW lower port '{cpw_config.lower}' not found. "
-                    f"Available: {[p.name for p in component.ports]}"
-                )
-
-            configure_cpw_port(
-                port_upper=port_upper,
-                port_lower=port_lower,
-                layer=cpw_config.layer,
-                length=cpw_config.length,
-                impedance=cpw_config.impedance,
-                excited=cpw_config.excited,
-                cpw_name=cpw_config.name,
-            )
-
-        self._configured_ports = True
-
-    def _generate_mesh_internal(
-        self,
-        output_dir: Path,
-        mesh_config: MeshConfig,
-        ports: list,
-        driven_config: Any,
-        model_name: str,
-        verbose: bool,
-        write_config: bool = True,
-    ) -> SimulationResult:
-        """Internal mesh generation."""
-        from gsim.palace.mesh import MeshConfig as LegacyMeshConfig
-        from gsim.palace.mesh import generate_mesh
-
-        component = self.geometry.component if self.geometry else None
-
-        # Get effective fmax from driven config if mesh doesn't specify
-        effective_fmax = mesh_config.fmax
-        if driven_config is not None and mesh_config.fmax == 100e9:
-            effective_fmax = driven_config.fmax
-
-        legacy_mesh_config = LegacyMeshConfig(
-            refined_mesh_size=mesh_config.refined_mesh_size,
-            max_mesh_size=mesh_config.max_mesh_size,
-            cells_per_wavelength=mesh_config.cells_per_wavelength,
-            margin=mesh_config.margin,
-            air_above=mesh_config.air_above,
-            fmax=effective_fmax,
-            show_gui=mesh_config.show_gui,
-            preview_only=mesh_config.preview_only,
-            planar_conductors=mesh_config.planar_conductors,
-        )
-
-        # Resolve stack
-        stack = self._resolve_stack()
-
-        if verbose:
-            logger.info("Generating mesh in %s", output_dir)
-
-        mesh_result = generate_mesh(
-            component=component,
-            stack=stack,
-            ports=ports,
-            output_dir=output_dir,
-            config=legacy_mesh_config,
-            model_name=model_name,
-            driven_config=driven_config,
-            write_config=write_config,
-        )
-
-        # Store mesh_result for deferred config generation
-        self._last_mesh_result = mesh_result
-        self._last_ports = ports
-
-        return SimulationResult(
-            mesh_path=mesh_result.mesh_path,
-            output_dir=output_dir,
-            config_path=mesh_result.config_path,
-            port_info=mesh_result.port_info,
-            mesh_stats=mesh_result.mesh_stats,
-        )
-
-    def _get_ports_for_preview(self, stack: LayerStack) -> list:
-        """Get ports for preview."""
-        from gsim.palace.ports import extract_ports
-
-        component = self.geometry.component if self.geometry else None
-        self._configure_ports_on_component(stack)
-        return extract_ports(component, stack)
-
-    # -------------------------------------------------------------------------
-    # Preview
-    # -------------------------------------------------------------------------
-
-    def preview(
-        self,
-        *,
-        preset: Literal["coarse", "default", "fine"] | None = None,
-        refined_mesh_size: float | None = None,
-        max_mesh_size: float | None = None,
-        margin: float | None = None,
-        air_above: float | None = None,
-        fmax: float | None = None,
-        planar_conductors: bool | None = None,
-        show_gui: bool = True,
-    ) -> None:
-        """Preview the mesh without running simulation.
-
-        Opens the gmsh GUI to visualize the mesh interactively.
-
-        Args:
-            preset: Mesh quality preset ("coarse", "default", "fine")
-            refined_mesh_size: Mesh size near conductors (um)
-            max_mesh_size: Max mesh size in air/dielectric (um)
-            margin: XY margin around design (um)
-            air_above: Air above top metal (um)
-            fmax: Max frequency for mesh sizing (Hz)
-            planar_conductors: Treat conductors as 2D PEC surfaces
-            show_gui: Show gmsh GUI for interactive preview
-
-        Example:
-            >>> sim.preview(preset="fine", planar_conductors=True, show_gui=True)
-        """
-        from gsim.palace.mesh import MeshConfig as LegacyMeshConfig
-        from gsim.palace.mesh import generate_mesh
-
-        component = self.geometry.component if self.geometry else None
-
-        # Validate configuration
-        validation = self.validate_config()
-        if not validation.valid:
-            raise ValueError("Invalid configuration:\n" + "\n".join(validation.errors))
-
-        # Build mesh config
-        mesh_config = self._build_mesh_config(
-            preset=preset,
-            refined_mesh_size=refined_mesh_size,
-            max_mesh_size=max_mesh_size,
-            margin=margin,
-            air_above=air_above,
-            fmax=fmax,
-            planar_conductors=planar_conductors,
-            show_gui=show_gui,
-        )
-
-        # Resolve stack
-        stack = self._resolve_stack()
-
-        # Get ports
-        ports = self._get_ports_for_preview(stack)
-
-        # Build legacy mesh config with preview mode
-        legacy_mesh_config = LegacyMeshConfig(
-            refined_mesh_size=mesh_config.refined_mesh_size,
-            max_mesh_size=mesh_config.max_mesh_size,
-            cells_per_wavelength=mesh_config.cells_per_wavelength,
-            margin=mesh_config.margin,
-            air_above=mesh_config.air_above,
-            fmax=mesh_config.fmax,
-            show_gui=show_gui,
-            preview_only=True,
-            planar_conductors=mesh_config.planar_conductors,
-        )
-
-        # Generate mesh in temp directory
-        with tempfile.TemporaryDirectory() as tmpdir:
-            generate_mesh(
-                component=component,
-                stack=stack,
-                ports=ports,
-                output_dir=tmpdir,
-                config=legacy_mesh_config,
-            )
-
-    # -------------------------------------------------------------------------
-    # Mesh generation
-    # -------------------------------------------------------------------------
-
-    def mesh(
-        self,
-        *,
-        preset: Literal["coarse", "default", "fine"] | None = None,
-        refined_mesh_size: float | None = None,
-        max_mesh_size: float | None = None,
-        margin: float | None = None,
-        air_above: float | None = None,
-        fmax: float | None = None,
-        planar_conductors: bool | None = None,
-        show_gui: bool = False,
-        model_name: str = "palace",
-        verbose: bool = True,
-    ) -> SimulationResult:
-        """Generate the mesh for Palace simulation.
-
-        Only generates the mesh file (palace.msh). Config is generated
-        separately with write_config().
-
-        Requires set_output_dir() to be called first.
-
-        Args:
-            preset: Mesh quality preset ("coarse", "default", "fine")
-            refined_mesh_size: Mesh size near conductors (um), overrides preset
-            max_mesh_size: Max mesh size in air/dielectric (um), overrides preset
-            margin: XY margin around design (um), overrides preset
-            air_above: Air above top metal (um), overrides preset
-            fmax: Max frequency for mesh sizing (Hz), overrides preset
-            planar_conductors: Treat conductors as 2D PEC surfaces, overrides mesh_config
-            show_gui: Show gmsh GUI during meshing
-            model_name: Base name for output files
-            verbose: Print progress messages
-
-        Returns:
-            SimulationResult with mesh path
-
-        Raises:
-            ValueError: If output_dir not set or configuration is invalid
-
-        Example:
-            >>> sim.set_output_dir("./sim")
-            >>> result = sim.mesh(preset="fine", planar_conductors=True)
-            >>> print(f"Mesh saved to: {result.mesh_path}")
-        """
-        from gsim.palace.ports import extract_ports
-
-        if self._output_dir is None:
-            raise ValueError("Output directory not set. Call set_output_dir() first.")
-
-        component = self.geometry.component if self.geometry else None
-
-        # Build mesh config
-        mesh_config = self._build_mesh_config(
-            preset=preset,
-            refined_mesh_size=refined_mesh_size,
-            max_mesh_size=max_mesh_size,
-            margin=margin,
-            air_above=air_above,
-            fmax=fmax,
-            planar_conductors=planar_conductors,
-            show_gui=show_gui,
-        )
-
-        # Validate configuration
-        validation = self.validate_config()
-        if not validation.valid:
-            raise ValueError("Invalid configuration:\n" + "\n".join(validation.errors))
-
-        output_dir = self._output_dir
-
-        # Resolve stack and configure ports
-        stack = self._resolve_stack()
-        self._configure_ports_on_component(stack)
-
-        # Extract ports
-        palace_ports = extract_ports(component, stack)
-
-        # Generate mesh (config is written separately by simulate() or write_config())
-        return self._generate_mesh_internal(
-            output_dir=output_dir,
-            mesh_config=mesh_config,
-            ports=palace_ports,
-            driven_config=self.driven,
-            model_name=model_name,
-            verbose=verbose,
-            write_config=False,
-        )
-
-    def write_config(self) -> Path:
-        """Write Palace config.json after mesh generation.
-
-        Use this when mesh() was called with write_config=False.
-
-        Returns:
-            Path to the generated config.json
-
-        Raises:
-            ValueError: If mesh() hasn't been called yet
-
-        Example:
-            >>> result = sim.mesh("./sim", write_config=False)
-            >>> config_path = sim.write_config()
-        """
-        from gsim.palace.mesh.generator import write_config as gen_write_config
-
-        if self._last_mesh_result is None:
-            raise ValueError("No mesh result. Call mesh() first.")
-
-        if not self._last_mesh_result.groups:
-            raise ValueError(
-                "Mesh result has no groups data. "
-                "Was mesh() called with write_config=True already?"
-            )
-
-        stack = self._resolve_stack()
-        config_path = gen_write_config(
-            mesh_result=self._last_mesh_result,
-            stack=stack,
-            ports=self._last_ports,
-            driven_config=self.driven,
-        )
-
-        return config_path
-
-    # -------------------------------------------------------------------------
-    # Simulation
-    # -------------------------------------------------------------------------
-
-    def simulate(
-        self,
-        *,
-        verbose: bool = True,
-    ) -> dict[str, Path]:
-        """Run simulation on GDSFactory+ cloud.
-
-        Requires mesh() and write_config() to be called first.
-
-        Args:
-            verbose: Print progress messages
-
-        Returns:
-            Dict mapping result filenames to local paths
-
-        Raises:
-            ValueError: If output_dir not set
-            FileNotFoundError: If mesh or config files don't exist
-            RuntimeError: If simulation fails
-
-        Example:
-            >>> results = sim.simulate()
-            >>> print(f"S-params saved to: {results['port-S.csv']}")
-        """
-        from gsim.gcloud import run_simulation
-
-        if self._output_dir is None:
-            raise ValueError("Output directory not set. Call set_output_dir() first.")
-
-        output_dir = self._output_dir
-
-        return run_simulation(
-            output_dir,
-            job_type="palace",
-            verbose=verbose,
-        )
-
-    def simulate_local(
-        self,
-        *,
-        verbose: bool = True,
-    ) -> dict[str, Path]:
-        """Run simulation locally using Palace.
-
-        Requires mesh() and write_config() to be called first,
-        and Palace to be installed locally.
-
-        Args:
-            verbose: Print progress messages
-
-        Returns:
-            Dict mapping result filenames to local paths
-
-        Raises:
-            NotImplementedError: Local simulation is not yet implemented
-        """
-        raise NotImplementedError(
-            "Local simulation is not yet implemented. "
-            "Use simulate() to run on GDSFactory+ cloud."
+            waveport_boundary=waveport_boundary,
+            save_step=save_step,
+            save_fields_at=fields_at,
         )
 
 

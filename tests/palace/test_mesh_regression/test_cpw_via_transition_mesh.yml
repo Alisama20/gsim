@@ -1,0 +1,25 @@
+groups:
+  boundary_surfaces:
+  - absorbing
+  conductor_surfaces:
+  - metal5_xy
+  - metal5_z
+  - topmetal1_xy
+  - topmetal1_z
+  - topmetal2_xy
+  - topmetal2_z
+  pec_surfaces: []
+  port_surfaces:
+  - P1
+  - P2
+  volumes:
+  - air
+  - sin
+  - sio2
+  - topvia1
+  - topvia2
+mesh:
+  elements: 14347
+  invalid_elements: 0
+  nodes: 1837
+  tetrahedra: 9135

@@ -1,13 +1,22 @@
 # Simulation outputs
+/output/
 sim-data-*/
 palace-sim-*/
+meep-sim-*/
+tcad-twmzm*/
+tcad-sim-*/
+sim_*/
+
+uv.lock
 
 # files
+nbs/*.py
 *.c
 *.cover
 *.egg
 *.egg-info
 *.log
+!tests/palace/fixtures/**/palace.log
 *.manifest
 *.mo
 *.pot
@@ -16,6 +25,7 @@ palace-sim-*/
 *.sage.py
 *.so
 *.spec
+*.lyp
 .Python
 .cache
 .coverage
@@ -42,10 +52,11 @@ local_settings.py
 nosetests.xml
 pip-delete-this-directory.txt
 pip-log.txt
-uv.lock
 .DS_Store
 
 # folders
+/exploration/
+.kilo/
 .cursor/
 .eggs/
 .hypothesis/
@@ -55,6 +66,7 @@ uv.lock
 .pytest_cache/
 .tox/
 .vscode/
+.worktrees/
 ENV/
 __pycache__/
 __pypackages__/
@@ -76,6 +88,9 @@ lib64/
 parts/
 pip-wheel-metadata/
 profile_default/
+!/scripts/ipython/profile_default/
+/scripts/ipython/profile_default/*
+!/scripts/ipython/profile_default/ipython_kernel_config.py
 sdist/
 share/python-wheels/
 site/
@@ -85,3 +100,6 @@ venv.bak/
 venv/
 wheelhouse/
 wheels/
+
+tcad-bj2012*/
+palace-sim-bj2012*/
