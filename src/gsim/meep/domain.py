@@ -89,6 +89,24 @@ def materialized_component_xy_bounds(
     component: Any,
 ) -> tuple[float, float, float, float] | None:
     """Return a non-empty materialized component bbox as X/Y bounds."""
+    if getattr(component, "kdb_cell", None) is None:
+        # gdsf: no klayout cell to measure; use the polygons it holds.
+        from gsim.common.layout_access import layout_dbu, polygons_by_gds
+
+        boxes = [
+            polygon.bbox()
+            for polygons in polygons_by_gds(component).values()
+            for polygon in polygons
+        ]
+        if not boxes:
+            return None
+        dbu = layout_dbu(component)
+        return (
+            min(box.left for box in boxes) * dbu,
+            min(box.bottom for box in boxes) * dbu,
+            max(box.right for box in boxes) * dbu,
+            max(box.top for box in boxes) * dbu,
+        )
     integer_bbox = component.kdb_cell.bbox()
     if integer_bbox.empty():
         return None

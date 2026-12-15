@@ -18,6 +18,7 @@ always used, unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import klayout.db as kdb
@@ -134,8 +135,35 @@ def polygons_by_gds(component: Any) -> dict[GdsTuple, list[kdb.Polygon]]:
     return grouped
 
 
+def add_polygons(
+    component: Any,
+    gds_layer: GdsTuple,
+    polygons: Iterable[kdb.Polygon],
+    *,
+    dbu: float,
+) -> None:
+    """Draw klayout polygons on a component through ``add_polygon``.
+
+    This is the write side of :func:`polygons_by_gds` for a component that has
+    no klayout cell to insert shapes into. ``add_polygon`` takes um points, so
+    each polygon is converted with *dbu*. A polygon with holes is drawn as one
+    ring (keyholes), as GDS stores it.
+
+    Args:
+        component: A component with ``add_polygon(points, layer=...)``.
+        gds_layer: Target GDS ``(layer, datatype)``.
+        polygons: Polygons in database units of *dbu*.
+        dbu: Database unit of *polygons*, in um.
+    """
+    for polygon in polygons:
+        ring = polygon.to_simple_polygon()
+        points = [(point.x * dbu, point.y * dbu) for point in ring.each_point()]
+        component.add_polygon(points, layer=gds_layer)
+
+
 __all__ = [
     "DEFAULT_DBU",
+    "add_polygons",
     "default_dbu",
     "layer_polygons",
     "layout_dbu",

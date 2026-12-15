@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from gsim.common.polygon import _has_klayout_cell, _source_regions
+
 
 @dataclass(frozen=True)
 class PhysicalLayerExport:
@@ -91,12 +93,54 @@ def _evaluate_level_region(component: Any, level: Any) -> Any:
     return layer_level_region(component, level)
 
 
-def _source_layer_region(component: Any, gds_layer: tuple[int, int]) -> Any:
-    """Read one concrete source-mask layer recursively from *component*."""
+def _source_layer_region(
+    component: Any,
+    gds_layer: tuple[int, int],
+    source_regions: dict[tuple[int, int], Any] | None = None,
+) -> Any:
+    """Read one concrete source-mask layer recursively from *component*.
+
+    A component without a klayout cell (gdsf) has no layer index to read; its
+    polygons come from *source_regions*, the result of
+    :func:`gsim.common.polygon._source_regions`.
+    """
+    if source_regions is not None:
+        import klayout.db as kdb
+
+        return source_regions.get(gds_layer, kdb.Region()).dup()
+
     from kfactory import kdb
 
     layer_index = component.kcl.layer(*gds_layer)
     return kdb.Region(component.kdb_cell.begin_shapes_rec(layer_index))
+
+
+def _source_gds_layers(component: Any) -> set[tuple[int, int]]:
+    """The GDS tuples a component draws on, to keep simulation tuples apart."""
+    if _has_klayout_cell(component):
+        return {tuple(layer) for layer in component.layers}
+
+    from gsim.common.layout_access import polygons_by_gds
+
+    return set(polygons_by_gds(component))
+
+
+def _draw_region(
+    materialized: Any,
+    target: tuple[int, int],
+    region: Any,
+    *,
+    dbu: float,
+) -> None:
+    """Draw *region* (database units of *dbu*) on *target* of *materialized*."""
+    if _has_klayout_cell(materialized):
+        target_index = materialized.kcl.layer(*target)
+        materialized.shapes(target_index).insert(region)
+        return
+
+    from gsim.common.layout_access import add_polygons
+
+    add_polygons(materialized, target, region.each(), dbu=dbu)
 
 
 def _build_gdsfactory_stack(
@@ -133,10 +177,18 @@ def materialize_physical_layers(component: Any, stack: Any) -> PhysicalLayerExpo
     component and both returned stacks must be consumed together.
     """
     from gsim._gdsfactory import gf
+    from gsim.common.layout_access import layout_dbu
 
     source_stack = _active_gdsfactory_stack(stack)
-    used_layers = {tuple(layer) for layer in component.layers}
+    used_layers = _source_gds_layers(component)
     layer_map = allocate_physical_layers(list(stack.layers), used_layers)
+
+    # Without a klayout cell the source is read once, as regions made from its
+    # polygons, and the result is drawn with ``add_polygon``.
+    source_regions = (
+        None if _has_klayout_cell(component) else _source_regions(component)
+    )
+    dbu = layout_dbu(component)
 
     materialized = gf.Component()
     remapped_stack = stack.model_copy(deep=True)
@@ -144,17 +196,19 @@ def materialize_physical_layers(component: Any, stack: Any) -> PhysicalLayerExpo
     for layer_name, layer in stack.layers.items():
         source_level = _matching_layer_level(layer_name, layer, source_stack)
         if source_level is None:
-            region = _source_layer_region(component, tuple(layer.gds_layer))
+            region = _source_layer_region(
+                component, tuple(layer.gds_layer), source_regions
+            )
         else:
             region = _evaluate_level_region(component, source_level)
 
         target = layer_map[layer_name]
-        target_index = materialized.kcl.layer(*target)
-        materialized.shapes(target_index).insert(region)
+        _draw_region(materialized, target, region, dbu=dbu)
         remapped_stack.layers[layer_name].gds_layer = target
 
     materialized.add_ports(component.ports)
-    materialized.copy_child_info(component)
+    if hasattr(materialized, "copy_child_info"):
+        materialized.copy_child_info(component)
 
     physical_gdsfactory_stack = _build_gdsfactory_stack(
         remapped_stack,
