@@ -197,8 +197,8 @@ class PortSource(Source):
 
         sim.source(
             port="o1",
-            mode={"kind": "te_like", "te_axis": "z"},
-            port_modes={"o2": {"kind": "tm_like", "te_axis": "z"}},
+            mode={"kind": "te_like", "te_axis": "y"},
+            port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
         )
 
     A ``te_axis`` given for a port must be transverse to that port. Results

@@ -475,8 +475,8 @@ to the mode that port reads. This injects TE at `o1` and reads TM at `o2`:
 ```python
 sim.source(
     port="o1",
-    mode={"kind": "te_like", "te_axis": "z"},
-    port_modes={"o2": {"kind": "tm_like", "te_axis": "z"}},
+    mode={"kind": "te_like", "te_axis": "y"},
+    port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
 )
 ```
 
@@ -486,8 +486,13 @@ selects no guided mode, the output ports read the fundamental mode unless
 the waveguide port `o1`:
 
 ```python
-sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "z"}})
+sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "y"}})
 ```
+
+`te_axis` is the direction of the TE-like mode's electric field. For a strip
+waveguide in the chip plane, TE has its field across the guide in the plane:
+`"y"` for ports facing x, `"x"` for ports facing y. `te_axis="z"` names the
+mode with a vertical field, which is the TM-like one of a strip waveguide.
 
 `write()` stores the selection as `geometry.ports.<name>.mode` in `config.json`.
 Ports not listed keep reading the source's mode, and a configuration without
