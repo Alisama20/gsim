@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from gsim.common import Geometry, LayerStack
 from gsim.common.cloud import CloudJobMixin
+from gsim.palace._margins import normalize_margin
 from gsim.palace._mesh_reuse import PORT_LISTS
 from gsim.palace._superconductor import SuperconductorConfig
 from gsim.palace.models import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from gdsfactory.component import Component
 
     from gsim.palace._mesh_fingerprint import PortDeclaration
+    from gsim.palace.estimate import ResourceEstimate
     from gsim.palace.mesh.geometry import GeometryData
     from gsim.palace.mesh.nets import Nets
     from gsim.palace.ports.config import PalacePort
@@ -728,8 +730,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     def set_airbox(
         self,
         *,
-        margin_x: float | None = None,
-        margin_y: float | None = None,
+        margin_x: float | tuple[float, float] | None = None,
+        margin_y: float | tuple[float, float] | None = None,
         z_above: float | None = None,
         z_below: float | None = None,
         material: str = "air",
@@ -753,10 +755,13 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         airbox region remains air.
 
         Args:
-            margin_x: Airbox x-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
-            margin_y: Airbox y-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
+            margin_x: Airbox x-margin around the design (um). A float pads
+                both sides equally; a ``(low, high)`` tuple pads the -x side
+                by ``low`` and the +x side by ``high``. Defaults to ``0.0``
+                when omitted.
+            margin_y: Airbox y-margin around the design (um), a float or a
+                ``(low, high)`` tuple for the -y and +y sides. Defaults to
+                ``0.0`` when omitted.
             z_above: Airbox extension above the stack top (um).
                 Defaults to ``0.0`` when omitted.
             z_below: Airbox extension below the stack bottom (um).
@@ -770,16 +775,21 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 substrate layer left out of the stack does not move it.
             material: Background material name for the padded region
                 (default ``"air"``).
+
+        Note:
+            With wave ports and the default PEC outer wall, a conductor that
+            touches a side wall without a port on it is shorted to the box.
+            The 2-D port eigenproblem then finds only an evanescent mode. Give
+            such a side a margin, and use ``0`` only on the sides the ports
+            face. A corner whose ports face -y and +x needs
+            ``margin_x=(50, 0), margin_y=(0, 50)``, which one margin per axis
+            cannot express.
         """
-        mx = 0.0 if margin_x is None else margin_x
-        my = 0.0 if margin_y is None else margin_y
+        mx = normalize_margin(0.0 if margin_x is None else margin_x, "margin_x")
+        my = normalize_margin(0.0 if margin_y is None else margin_y, "margin_y")
         za = 0.0 if z_above is None else z_above
         zb = 0.0 if z_below is None else z_below
 
-        if mx < 0:
-            raise ValueError("margin_x must be >= 0")
-        if my < 0:
-            raise ValueError("margin_y must be >= 0")
         if za < 0 or zb < 0:
             raise ValueError("z_above and z_below must be >= 0")
         if not material or not isinstance(material, str):
@@ -2084,6 +2094,10 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                     eigensolver_ksp_tol=port_config.eigensolver_ksp_tol,
                     eigensolver_max_size=port_config.eigensolver_max_size,
                     eigensolver_verbose=port_config.eigensolver_verbose,
+                    eigensolver_max_its=port_config.eigensolver_max_its,
+                    eigensolver_complex_coarse_solve=(
+                        port_config.eigensolver_complex_coarse_solve
+                    ),
                     modes=port_config.modes,
                     excite_modes=port_config.excite_modes,
                     pilot_paths=port_config.pilot_paths,
@@ -3334,6 +3348,73 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # Cloud: fine-grained control
     # -------------------------------------------------------------------------
 
+    def estimate_resources(
+        self, *, machine_memory_gib: float | None = None
+    ) -> ResourceEstimate:
+        """Estimate the peak memory and the solve time of this simulation.
+
+        Call it after :meth:`mesh` and :meth:`write_config`: it reads the mesh
+        statistics and the written ``config.json`` and changes nothing. The
+        number of unknowns is counted in the generated mesh. Memory is the
+        figure to rely on (typical error 4 to 16 % for driven and eigenmode
+        runs); time is given as a range only. Solvers and linear solvers
+        without a fit get no estimate (``available`` is ``False``).
+
+        Args:
+            machine_memory_gib: Memory per node (GiB) to compare the estimate
+                with. ``None`` takes the largest successful run in the fitted
+                data, 194.55 GiB on 95 MPI processes, which is not a limit of
+                the cloud service.
+
+        Returns:
+            The :class:`~gsim.palace.estimate.ResourceEstimate`.
+
+        Example:
+            >>> sim.mesh()
+            >>> sim.write_config()
+            >>> estimate = sim.estimate_resources()
+            >>> print(estimate)
+        """
+        import json
+
+        from gsim.palace.estimate import (
+            estimate_from_inputs,
+            unavailable_estimate,
+        )
+
+        result = self._last_mesh_result
+        if result is None:
+            return unavailable_estimate(
+                "no mesh: call mesh() first", machine_memory_gib=machine_memory_gib
+            )
+        config_path = getattr(result, "config_path", None)
+        if config_path is None and self._output_dir is not None:
+            config_path = self._output_dir / "config.json"
+        if config_path is None or not Path(config_path).is_file():
+            return unavailable_estimate(
+                "no config.json: call write_config() first",
+                machine_memory_gib=machine_memory_gib,
+            )
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        return estimate_from_inputs(
+            config,
+            getattr(result, "mesh_stats", None),
+            machine_memory_gib=machine_memory_gib,
+        )
+
+    def _log_resource_estimate(self) -> None:
+        """Log the resource estimate before a job is prepared for upload.
+
+        The estimate is advice: whatever goes wrong while making it is logged
+        at debug level and never stops the upload.
+        """
+        from gsim.palace.estimate import log_estimate
+
+        try:
+            log_estimate(self.estimate_resources())
+        except Exception:
+            logger.debug("Palace resource estimate failed", exc_info=True)
+
     def _prepare_upload_dir(self) -> Path:
         """Prepare a temp directory with all config/mesh files for upload.
 
@@ -3351,6 +3432,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Always (re)generate config.json to reflect current driven settings
         self.write_config()
+        self._log_resource_estimate()
 
         # Copy input files to a temp dir so we don't destroy the user's directory
         tmp = Path(tempfile.mkdtemp(prefix="palace_"))
@@ -3801,6 +3883,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         eigensolver_ksp_tol: float | None = None,
         eigensolver_max_size: int | None = None,
         eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
     ) -> None:
         """Add a single element wave port.
 
@@ -3829,6 +3913,17 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 pick its own default.
             eigensolver_verbose: Palace Verbose level for this port's
                 mode solve. None uses Palace's own default.
+            eigensolver_max_its: Palace MaxIts (GMRES iteration limit of
+                the linear solve inside the eigenvalue iteration) for this
+                port's mode solve. None uses Palace's own default (45).
+                Raise it when the two ends of a uniform line report
+                different propagation constants in ``palace.log``.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+                this port's mode solve: True factorizes the complex system
+                exactly, False uses a real-valued approximation. None
+                inherits the simulation's linear-solver setting
+                (``complex_coarse_solve``, True by default). Needs Palace
+                v0.19 or later.
 
         Example:
             >>> sim.add_wave_port(
@@ -3857,6 +3952,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 eigensolver_ksp_tol=eigensolver_ksp_tol,
                 eigensolver_max_size=eigensolver_max_size,
                 eigensolver_verbose=eigensolver_verbose,
+                eigensolver_max_its=eigensolver_max_its,
+                eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
             )
         )
 
@@ -3879,6 +3976,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         eigensolver_ksp_tol: float | None = None,
         eigensolver_max_size: int | None = None,
         eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
     ) -> None:
         """Add a wave port that follows several modes on one port face.
 
@@ -3925,6 +4024,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             eigensolver_ksp_tol: Palace KSPTol of the mode solve.
             eigensolver_max_size: Palace MaxSize of the mode solve.
             eigensolver_verbose: Palace Verbose level of the mode solve.
+            eigensolver_max_its: Palace MaxIts of the mode solve.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve of
+                the mode solve (Palace v0.19 or later).
 
         Raises:
             ValueError: If this is not a driven simulation, or the modes,
@@ -3970,6 +4072,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             eigensolver_ksp_tol=eigensolver_ksp_tol,
             eigensolver_max_size=eigensolver_max_size,
             eigensolver_verbose=eigensolver_verbose,
+            eigensolver_max_its=eigensolver_max_its,
+            eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
         )
         self.wave_ports = [p for p in self.wave_ports if p.name != name]
         self.wave_ports.append(config)

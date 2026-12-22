@@ -5,9 +5,10 @@ What Palace does with a key once it reads it is described in Palace's own config
 reproduce. Statements that were not checked are marked *not verified*, and the list is repeated at the end.
 
 Every number below comes from the gpdk CPW line in the snippets on this page (coarse preset), from the gsim source, from the tests named
-in the text, or from the stored solver results of the section [Surface model against meshed volume](#surface-model-against-meshed-volume).
-The snippets stop at `write_config()`. Only that section was solved: ten Palace runs on a 5 um thick line, not the 0.7 um `metal1`
-of the snippets.
+in the text, or from two sets of solver results. One is the stored ten Palace runs of
+[Surface model against meshed volume](#surface-model-against-meshed-volume), on a 5 um thick line. The other is the cloud runs of
+[Surface model versus volume metal on a CPW](#surface-model-versus-volume-metal-on-a-cpw), on a 2 um thick line. The snippets stop at
+`write_config()`.
 
 ## What gsim writes for a conductor
 
@@ -136,13 +137,15 @@ gsim's own comments and tests say this; Palace's release notes were not read:
 
 ## Wave ports and the conductor
 
-With wave ports, the default `waveport_boundary="pec"` lists the conductor attributes, together with the absorbing and impedance
-attributes, under `Boundaries.WavePortPEC`. In the port's 2D mode solve the metal is then a perfect conductor, while the 3D problem keeps
-its `Conductivity` boundaries. `waveport_boundary="inherit"` writes no `WavePortPEC`, so the port mode sees the same surface impedance.
+With wave ports, the default `waveport_boundary="inherit"` (since gsim 0.11.0) writes no `WavePortPEC`, so the port mode sees the same
+surface impedance as the 3D problem. `waveport_boundary="pec"`, the default before 0.11.0, lists the conductor attributes, together with
+the absorbing and impedance attributes, under `Boundaries.WavePortPEC`. In the port's 2D mode solve the metal is then a perfect
+conductor, while the 3D problem keeps its `Conductivity` boundaries.
 Test: `test_wave_port_case_with_waveport_pec`. Details and the outer-wall rule are in the [Palace guide](api/palace.md).
 
 For a `BoundaryModeSim`, `sim.conductor_boundary = "pec"` moves the conductor attributes from `Boundaries.Conductivity` to
-`Boundaries.PEC`, so that the 2D modes are comparable with the port modes above. The default, `"conductivity"`, keeps them lossy.
+`Boundaries.PEC`, so that the 2D modes are comparable with the port modes of `waveport_boundary="pec"`. The default,
+`"conductivity"`, keeps them lossy, like the port modes of the default `waveport_boundary="inherit"`.
 
 ## When to use a PEC sheet
 
@@ -301,6 +304,29 @@ check passed for all ten: GMRES reached the tolerance of 1e-8 in 7 to 10 iterati
 say how large the discretization error is. The `estimator` check is `unknown`, as it is for a normal run. The exit status and OOM checks
 are `unknown` because the downloaded files do not record them. In the surface run at t / delta = 5, MUMPS ran out of workspace in the
 first factorization. Palace repeated it with a larger memory relaxation (40), and the solve then converged.
+
+## Surface model versus volume metal on a CPW
+
+The comparison below is not stored in this repository; it comes from cloud runs of Palace 295645f (a main build after 0.19) on one case
+([#539](https://github.com/gdsfactory/gsim/issues/539)). Case: shielded CPW on gpdk `metal3`, aluminum, 2 um thick, sigma = 3.77e7 S/m, 2D
+boundary-mode solve. The reference is the same line with the metal meshed as a lossy volume, which agrees with femwell to about 3e-6 in
+n_eff.
+
+| Frequency (GHz) | delta, Al (um) | t / delta | Surface model / volume, attenuation |
+| --- | --- | --- | --- |
+| 10 | 0.82 | 2.4 | 0.71 |
+| 25 | 0.52 | 3.8 | 0.74 |
+| 50 | 0.37 | 5.4 | 0.80 |
+
+At 25 GHz the surface model gives 26 % less loss than the volume metal. The settings barely move it: without `Thickness` or with `Thickness`
+100 um the loss rises by 6 % and is still 22 % low, and field order 3 or a 0.075 um edge mesh change nothing. The deficit follows the skin
+depth: with sigma = 1e10 S/m (delta 0.03 um) it disappears, and with sigma / 4 (delta 1.04 um) it grows. 73 % of the conductor loss on the
+outline sits within 0.5 um of the 90 degree edges, where the field varies on the scale of delta and a local surface impedance is not exact.
+At 1 GHz (t / delta 0.8) no surface setting matches the volume result, in loss or in the effective permittivity.
+
+For conductor loss on a CPW or any line with edges comparable to delta, mesh the metal as a lossy volume ([Meshing a conductor as a lossy
+volume](#meshing-a-conductor-as-a-lossy-volume)). The surface model is cheaper and fine for the phase: on this case its eps_eff is within 1
+% of the volume result at 25 and 50 GHz and 3 % low at 10 GHz.
 
 ## Superconducting layers (London penetration depth)
 
@@ -471,7 +497,7 @@ sides, alpha would be about half. In the 3D runs the lowest mode was taken as th
 
 ## Not verified
 
-- What Palace does with these keys, beyond the ten runs above. In particular what formula it applies with `Thickness` on a cracked
+- What Palace does with these keys, beyond the two comparisons above. In particular what formula it applies with `Thickness` on a cracked
   boundary. The runs show that the cloud runtime accepted `Crack` and read `Thickness`, not what it did with them.
 - How large the metal-loss error of the surface model is. The ratios above include the absorbed power that is not metal loss, because the
   PEC-sheet baseline was not run. They come from one line, one thickness and one mesh sizing, and no mesh-convergence pair was run.

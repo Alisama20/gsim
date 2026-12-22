@@ -299,19 +299,37 @@ provenance checks.
 
 ## Numeric wave-port boundaries
 
-The default `waveport_boundary="pec"` approximates finite conductivity, impedance
-and absorbing boundaries as PEC **inside the port eigenproblem**. Choose
-`"inherit"` to retain those physical conditions when solving the port mode:
+The default `waveport_boundary="inherit"` keeps finite conductivity, impedance
+and absorbing boundaries in the port eigenproblem, so the port mode carries the
+same loss as the 3D line. Choose `"pec"` to approximate those boundaries as PEC
+**inside the port eigenproblem**:
 
 ```python
 from gsim.palace import DrivenSim
 
 sim = DrivenSim()
-sim.set_driven(f=50e9, waveport_boundary="inherit")
+sim.set_driven(f=50e9, waveport_boundary="pec")
 # After geometry/ports are configured and the mesh is generated:
 # config = json.loads(sim.write_config().read_text())
-# "WavePortPEC" not in config["Boundaries"]
+# config["Boundaries"]["WavePortPEC"] lists those attributes
 ```
+
+**Changed in gsim 0.11.0.** Before 0.11.0 the default was `"pec"`. With a lossy
+3D line, a PEC port mode is a small impedance mismatch at each port: on the CPW
+wave-port example it raised the largest reflection over the band to −35 dB,
+against −42 dB with the lossy port solve, while transmission agreed to 0.002 dB (measurements in
+[Wave ports in Palace](../palace_wave_ports.md#4-the-port-eigenproblem-waveport_boundary)).
+Driven wave-port runs with conductivity, impedance or absorbing boundaries are
+affected: their S-parameters, mostly the reflections, change slightly, the
+port solve takes longer (about twice the run time on that example), and their
+configuration differs, so earlier cached cloud results are not reused. To keep
+the old behaviour, pass `waveport_boundary="pec"` to `set_driven()`. Saved
+driven settings that store `"pec"` keep it; saved driven settings written
+before the option existed have no `waveport_boundary` key and now load as
+`"inherit"`, so add `"waveport_boundary": "pec"` to them to keep the old
+results. A driven `write_config()` call without a `DrivenConfig` also uses
+`"inherit"`. Eigenmode runs with wave ports have no driven settings and keep
+the PEC approximation.
 
 Only the generated `Boundaries.WavePortPEC` override changes. The physical 3D
 conductivity, impedance and absorbing boundaries remain identical. Lumped ports
@@ -321,7 +339,7 @@ port fields and solver convergence for the chosen Palace runtime.
 
 The policies differ only when absorbing, conductivity or impedance boundaries
 exist; without these Robin terms, both omit `WavePortPEC`. A later `set_driven()`
-call rebuilds the driven settings, so repeat `waveport_boundary="inherit"` when
+call rebuilds the driven settings, so repeat `waveport_boundary="pec"` when
 updating other sweep options if you want to retain it.
 
 With wave ports, `DrivenSim` makes the outer wall of the 3D domain PEC
@@ -399,6 +417,15 @@ The same page lists the cloud runs that check the values against Palace.
 - [`ElectrostaticSim`][gsim.palace.ElectrostaticSim]
 - [`BoundaryModeSim`][gsim.palace.BoundaryModeSim]
 - [`MagnetostaticSim`][gsim.palace.MagnetostaticSim]
+
+## Resource estimate
+
+Peak memory and solve time of a driven or eigenmode run, from the generated mesh and `config.json`, before you submit.
+See [Estimate memory and time before you submit](../getting_started_palace.md#estimate-memory-and-time-before-you-submit)
+for what it covers and how accurate it is.
+
+- [`estimate_resources`][gsim.palace.estimate_resources]
+- [`ResourceEstimate`][gsim.palace.ResourceEstimate]
 
 ## Floquet eigenmodes
 
@@ -557,7 +584,8 @@ assert not inductance.problems()
   cancels the first-order wall error. An absorbing wall is refused, since Palace
   ignores it in a magnetostatic solve.
 - **Airbox and mesh.** Keep every airbox extent (`margin_x`, `margin_y`, `z_above`,
-  `z_below`) at least as large as the larger lateral side of the meshed conductors;
+  `z_below`) at least as large as the larger lateral side of the meshed conductors
+  (for a `(low, high)` margin, each side);
   marker layers that are not meshed do not count. `validate_config()` warns
   otherwise. Set `refined_mesh_size` to at most half the trace width, or pass
   `auto_size=True`, and keep `max_mesh_size` coarse in the large airbox. `fmax` has no
