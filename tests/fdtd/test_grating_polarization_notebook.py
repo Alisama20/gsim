@@ -12,7 +12,6 @@ import matplotlib.pyplot as plt
 import nbformat
 import numpy as np
 import pytest
-from gdsfactory.technology import LayerLevel
 
 NOTEBOOK_PATH = (
     Path(__file__).resolve().parents[2]
@@ -21,7 +20,6 @@ NOTEBOOK_PATH = (
 )
 TE_Y = {"kind": "te_like", "te_axis": "y"}
 TM_Y = {"kind": "tm_like", "te_axis": "y"}
-BACKGROUND_STATEMENT = 'layer_stack.layers["substrate"].background = True'
 
 
 def _cells() -> list[Any]:
@@ -30,12 +28,7 @@ def _cells() -> list[Any]:
 
 
 def _run(cell: Any, namespace: dict[str, Any]) -> None:
-    source = cell.source
-    if "background" not in LayerLevel.model_fields:
-        # ``LayerLevel.background`` needs a newer gdsfactory than this one. Skip
-        # only that statement so the rest of the notebook is still checked.
-        source = source.replace(BACKGROUND_STATEMENT, "pass")
-    exec(compile(source, str(NOTEBOOK_PATH), "exec"), namespace)  # noqa: S102
+    exec(compile(cell.source, str(NOTEBOOK_PATH), "exec"), namespace)  # noqa: S102
 
 
 @pytest.fixture(scope="module")
@@ -102,8 +95,9 @@ def test_reverse_runs_read_the_fiber_mode_of_the_forward_beam(configs):
         simulation = namespace["configure"](launch_mode=mode)
         simulation.geometry.mesh_size_nm = 1000.0
         document = json.loads(
-            simulation.write(Path(configs["tmp"]) / mode["kind"])
-            .config_path.read_text(encoding="utf8")
+            simulation.write(Path(configs["tmp"]) / mode["kind"]).config_path.read_text(
+                encoding="utf8"
+            )
         )
 
         assert document["excitation"]["type"] == "eigenmode"
@@ -114,56 +108,86 @@ def test_reverse_runs_read_the_fiber_mode_of_the_forward_beam(configs):
         assert fiber["region_min"] == beam["region_min"]
         assert fiber["region_max"] == beam["region_max"]
         mode_fields = fiber["fiber_mode"]
-        np.testing.assert_allclose(mode_fields["e_polarization"], beam["e_polarization"])
+        np.testing.assert_allclose(
+            mode_fields["e_polarization"], beam["e_polarization"]
+        )
         np.testing.assert_allclose(mode_fields["focal_point"], beam["focal_point"])
         assert mode_fields["waist_radius"] == pytest.approx(beam["waist_radius"])
         assert mode_fields["propagation_direction"] == [0, 0, 1]
 
 
-def test_comparison_cells_need_no_source_normalization(configs, monkeypatch, capsys):
-    namespace = configs["namespace"]
-    cells = configs["cells"]
-    extinction = next(cell for cell in cells if "extinction_db = " in cell.source)
-    reciprocal = next(cell for cell in cells if "te_reverse = " in cell.source)
-    wavelength_um = np.linspace(1.504, 1.604, 101)
-    valid = np.ones(101, dtype=bool)
+WAVELENGTH_UM = np.linspace(1.504, 1.604, 101)
+VALID = np.ones(101, dtype=bool)
 
-    def forward(modal_power: float) -> SimpleNamespace:
-        trace = SimpleNamespace(valid=valid, modal_power=np.full(101, modal_power))
-        return SimpleNamespace(
-            wavelength_um=wavelength_um, valid=valid, port_outputs={"o1": trace}
-        )
 
-    def reverse(efficiency: float) -> SimpleNamespace:
-        trace = SimpleNamespace(
-            magnitude=np.full(101, np.sqrt(efficiency)), valid=valid
-        )
-        monitor = SimpleNamespace(
-            name="o2", wavelength_um=wavelength_um, coupling_efficiency=trace
-        )
-        return SimpleNamespace(monitors={"o2": monitor})
+def _reverse_result(efficiency: float, *, converged: bool = True) -> SimpleNamespace:
+    trace = SimpleNamespace(magnitude=np.full(101, np.sqrt(efficiency)), valid=VALID)
+    monitor = SimpleNamespace(
+        name="o2", wavelength_um=WAVELENGTH_UM, coupling_efficiency=trace
+    )
+    return SimpleNamespace(
+        monitors={"o2": monitor}, convergence={"converged": converged}
+    )
 
-    namespace["te_result"] = forward(3.0)
-    namespace["tm_result"] = forward(3e-3)
-    reverse_results = {"te_like": reverse(0.25), "tm_like": reverse(2.5e-4)}
+
+def _stub_reverse_runs(configs, monkeypatch, results: dict[str, Any]) -> dict[str, Any]:
+    """Return the notebook namespace with `configure` giving stored reverse results."""
 
     class Reverse:
         def __init__(self, mode):
             self.mode = mode
 
         def run(self, **_):
-            return reverse_results[self.mode["kind"]]
+            return results[self.mode["kind"]]
 
-    forward_configure = namespace["configure"]
-    namespace["configure"] = lambda *a, launch_mode=None, **k: Reverse(launch_mode)
+    namespace = configs["namespace"]
+    monkeypatch.setitem(
+        namespace, "configure", lambda *_, launch_mode=None, **__: Reverse(launch_mode)
+    )
     monkeypatch.setattr(plt, "show", lambda: None)
+    return namespace
+
+
+def _cell(configs, text: str) -> Any:
+    return next(cell for cell in configs["cells"] if text in cell.source)
+
+
+def test_comparison_cells_need_no_source_normalization(configs, monkeypatch, capsys):
+    namespace = _stub_reverse_runs(
+        configs,
+        monkeypatch,
+        {"te_like": _reverse_result(0.25), "tm_like": _reverse_result(2.5e-4)},
+    )
+
+    def forward(modal_power: float) -> SimpleNamespace:
+        trace = SimpleNamespace(valid=VALID, modal_power=np.full(101, modal_power))
+        return SimpleNamespace(
+            wavelength_um=WAVELENGTH_UM, valid=VALID, port_outputs={"o1": trace}
+        )
+
+    monkeypatch.setitem(namespace, "te_result", forward(3.0))
+    monkeypatch.setitem(namespace, "tm_result", forward(3e-3))
     try:
-        _run(extinction, namespace)
-        _run(reciprocal, namespace)
+        _run(_cell(configs, "extinction_db = "), namespace)
+        _run(_cell(configs, "te_reverse = "), namespace)
         out = capsys.readouterr().out
         assert "TE: -6.0 dB, TM: -36.0 dB" in out
         assert "fiber launch: 30.0 dB" in out
         assert "reciprocal:   30.0 dB" in out
     finally:
-        namespace["configure"] = forward_configure
         plt.close("all")
+
+
+@pytest.mark.parametrize("unconverged", ["te_like", "tm_like"])
+def test_an_unconverged_reverse_run_gives_no_efficiency(
+    configs, monkeypatch, capsys, unconverged
+):
+    results = {
+        kind: _reverse_result(0.25, converged=kind != unconverged)
+        for kind in ("te_like", "tm_like")
+    }
+    namespace = _stub_reverse_runs(configs, monkeypatch, results)
+
+    with pytest.raises(AssertionError, match="Increase run duration"):
+        _run(_cell(configs, "te_reverse = "), namespace)
+    assert capsys.readouterr().out == ""
