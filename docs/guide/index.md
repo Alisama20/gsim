@@ -661,12 +661,13 @@ dispersion = PlasmaDispersionModel.nedeljkovic_1550()
 
 def neff_at(carriers, optical_mesh, wavelength_um=1.55):
     base = epsilon_by_region(optical_mesh, stack, wavelength_um=wavelength_um)
-    on_mesh = transfer_carriers(carriers, optical_mesh, at="elements", fill=0.0, regions=["n_rib", "p_rib"])
+    doped = [name for name in ("n_pad", "n_rib", "p_rib", "p_pad") if name in base]
+    on_mesh = transfer_carriers(carriers, optical_mesh, at="elements", fill=0.0, regions=doped)
     dn = carrier_index_shift(on_mesh.electrons_cm3, on_mesh.holes_cm3, model=dispersion)
     dalpha = carrier_absorption_cm(on_mesh.electrons_cm3, on_mesh.holes_cm3, model=dispersion)
     eps = np.array([base[name] for name in on_mesh.region], dtype=complex)
     for i, name in enumerate(on_mesh.region):
-        if name in ("n_rib", "p_rib"):
+        if name in doped:
             eps[i] = permittivity_perturbation(
                 n0=np.sqrt(base[name].real), dn=dn[i], dalpha_cm=dalpha[i], wavelength_um=wavelength_um
             )
@@ -745,7 +746,7 @@ numbers are the ones check 1 quotes.*
   n_eff without an error. Check the boundary field ratio.
 
 **Notebooks.** [TCAD: PN junction C(V)](../nbs/tcad_pn_junction.md) and
-[TCAD: travelling-wave MZM](../nbs/tcad_twmzm.md), from doping to bandwidth. No separate phase-shifter notebook is planned.
+[TCAD: travelling-wave MZM](../nbs/tcad_twmzm.md), from doping to bandwidth.
 **API.** [TCAD guide](../api/tcad.md), [Shared components guide](../api/common.md) (PN junction model, staircase cross-section,
 TW-MZM figures of merit), [`tcad.Simulation`][gsim.tcad.Simulation], [`tcad.compare_capacitance`][gsim.tcad.compare_capacitance],
 [`vpi_length_vcm`][gsim.common.twmzm.vpi_length_vcm].
