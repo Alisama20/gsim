@@ -230,7 +230,10 @@ sim.domain(
 Explicit axis padding is measured from the resolved geometry bounds. Without
 `padding_z`, automatic Z sizing uses the PDK background stack when present,
 otherwise the shared padding. The shared fallback retains automatic guided-port
-alignment. Explicit axis padding must be zero on a side containing a guided
+alignment. If a blanket film extends past an automatic guided-port face and
+the port lies on the patterned geometry's edge, the film fills up to the port
+plane. Layout annotations can therefore extend past that face without moving
+it. Explicit axis padding must be zero on a side containing a guided
 port: waveguide extensions into padding are not currently supported, and a
 nonzero value on that side raises an error. For a bend with an input on the
 negative X face and an output on the positive Y face, use
@@ -258,6 +261,30 @@ sim.domain(
     clip_geometry=True,
 )
 ```
+
+### Port-based Z sizing
+
+Use `PortZBounds` to fit the physical Z domain to the lowest and
+highest edges of the guided port cross-sections, with the same clearance
+on both sides.
+
+```python
+from gsim import fdtd
+
+sim.domain(z_bounds=fdtd.PortZBounds(margin_um=1.5))
+sim.geometry(component=component)
+```
+
+Choose a numeric `(lower, upper)` tuple for a fixed Z window or `None`
+for the default Z sizing. Use `padding_z` only when `z_bounds` is unset.
+Saved domain settings represent a port-based window as
+`{"mode": "ports", "margin_um": 1.5}` for `z_bounds`.
+
+The inferred window clips material geometry in Z before material-card lookup.
+Selecting `PortZBounds` enables Z clipping. Use explicit Z bounds for layouts
+with free-space ports or without guided ports, or when the domain needs to
+include material beyond the port cross-sections. The solver adds PML outside
+the inferred physical bounds.
 
 ## Background default in 0.10.0
 
@@ -437,6 +464,22 @@ The implicit guided-port monitors use the same selection as the source.
 `te_axis` is a global coordinate axis and must be transverse to every guided
 port. Components with both x-normal and y-normal ports, such as a 90-degree
 bend, require `te_axis="z"`. Vertical fiber monitors do not use this selector.
+
+The 2D eigenmode window of each guided port is the port box expanded on both
+transverse sides by `window_padding_wavelengths` wavelengths (solver default
+1.5). Raise it for weakly confined modes whose evanescent tail the default
+window cuts off. The solver clamps the padding to between 8 and 64 cells per
+side and to the non-PML interior, so values that need more than 64 cells have no
+further effect. A larger window increases the estimated monitor memory. The
+setting is allowed with every `kind`; to change only the padding, keep the
+fundamental mode explicitly:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "fundamental", "window_padding_wavelengths": 3.0},
+)
+```
 
 Replace `sim.source` to use another physical source:
 

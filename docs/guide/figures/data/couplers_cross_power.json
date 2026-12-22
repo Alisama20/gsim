@@ -1,8 +1,6 @@
 {
   "all_runs_converged": true,
   "band_nm": [1510.0, 1600.0],
-  "case_1550": "coupler.cmt_vs_fdtd_1550.cross-solver",
-  "case_band": "coupler.cmt_vs_fdtd_band.cross-solver",
   "cell_size_nm": [[40, 40, 40]],
   "date": "2026-11-13T11:24:35Z",
   "fdtd_cross_1550": [

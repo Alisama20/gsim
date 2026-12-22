@@ -192,14 +192,13 @@ print(te0.n_eff.real, boundary_field_ratio(te0))  # 2.4449 and 4.1e-06 in the ru
 
 *Fundamental TE0 and TM0 modes of a 500 × 220 nm silicon strip in SiO₂ at 1.55 µm: |E|² normalised to its peak, the silicon core
 outlined in white, n_eff in the panel titles. Local `gsim.femwell` run on the generic-PDK stack (silicon index 3.476, oxide 1.444),
-2026-11-25. The benchmark cases `mode.strip_te0.convergence` and `mode.strip_tm0.convergence` give 2.4451 and 1.7701 for the
-same strip on a finer mesh.*
+2026-11-25. A finer mesh gives 2.4451 and 1.7701 for the same strip.*
 
 **What to check.**
 
 1. **Window.** `boundary_field_ratio(mode)` is the peak field at the window edge over the peak field. The figure scripts stop
    above 0.01. In the script behind the overview figure, a ±1.5 µm window clipped the TM0 tail (ratio 1.0e-2), so it uses ±2.5 µm.
-2. **Mesh.** Repeat on a finer mesh. The strip above gives 2.4449 here and 2.4451 on the benchmark's finer mesh.
+2. **Mesh.** Repeat on a finer mesh. The strip above gives 2.4449 here and 2.4451 on the finer mesh.
 3. **Order.** The femwell order is 2 by default. At order 1, femwell and Palace n_eff differed by about 9e-3 on the same mesh in
    the project's cross-check (see [Validation and benchmarks](#validation-and-benchmarks)).
 4. **Mode choice.** A cross-section can return modes that are not guided. The slot solve above returns, among its four modes, one
@@ -309,8 +308,8 @@ L = 20 µm, the device of the benchmark below. Local run with gsim 0.10.0 and 60
 *Cross-port power of a silicon directional coupler (500 × 220 nm guides, 236 nm gap) against its straight coupling length L.
 Left: FDTD at 1550 nm (17 cloud runs, 40 nm cells, all converged) and a femwell supermode model that integrates the index
 difference of the two supermodes along the coupler's gap profile. Right: the absolute difference at 1550 nm, and its largest
-value over 1510 to 1600 nm (1500 nm is below the noise floor in every run and is left out). Benchmark cases
-`coupler.cmt_vs_fdtd_1550` and `coupler.cmt_vs_fdtd_band`, cloud runs stored with the case dated 2026-11-13. The largest
+value over 1510 to 1600 nm (1500 nm is below the noise floor in every run and is left out). The runs
+are from 2026-11-13 and the values are in `figures/data/couplers_cross_power.json`. The largest
 differences are 0.017 (1550 nm, L = 24 µm) and 0.024 (1600 nm, L = 45 µm). The model is not a measurement.*
 
 **What to check.** Run these on the result of every device, not only on the first one.
@@ -1279,15 +1278,6 @@ is. Each entry says what was compared with what, what the stated result is, and 
 is a number that a test, a notebook or a docs page in this repository gives. Unless the entry says otherwise, it was not re-run
 for this guide. The guide does not summarise accuracy as one figure, because the evidence does not support one.
 
-![Relative difference of each stored benchmark case to its reference, by family, coloured by stored status](images/validation-benchmark-suite.png)
-
-*Stored results of the cross-solver benchmark suite, in a separate repository and not part of this one (cases dated 2026-11-12
-to 2026-11-18). One marker per case: the relative difference between the case's headline value and its reference, coloured by
-the status stored with the case. The thresholds differ per case and are not drawn. Of the 41 cases drawn, 9 are misses: five
-Meep mode-solver cases against femwell (the strip TE0 case records limited Meep grid resolution as the cause) and four RF
-cases. Cases still pending or skipped (12) are counted, not drawn, and the paper-device cases are left out. This is a snapshot
-of the stored files, not a re-run, and not an accuracy statement: the cases differ in what they compare.*
-
 **One solver against another.**
 
 - **[FDTD benchmark](../fdtd-benchmark.md)**
@@ -1495,15 +1485,14 @@ results, each marked. A number the author measured while writing is marked as su
 ## How the figures are made
 
 Each figure has a caption that says what is drawn and where the numbers come from: a local run with its date, or a stored
-benchmark case. The scripts that draw them are in `docs/guide/figures/` and write to `docs/guide/images/`, all with the shared
+result. The scripts that draw them are in `docs/guide/figures/` and write to `docs/guide/images/`, all with the shared
 style and size check in `_common.py`:
 
 - `make_modes.py` and `make_index.py` (femwell modes), `make_couplers_and_mmis.py` and `make_coupler_3d.py` (FDTD set-ups),
   `make_grating_coupler.py` (Meep XZ set-up), `make_rings_circuits.py` (layouts and SAX), `make_phase_shifters.py` (runs
   the PN junction notebook cells with DEVSIM), `make_pn_depletion.py` (closed form), `make_rf_line.py` (layout and stack),
-  `make_superconducting_resonators.py` (reads the resonator snippet on this page), `make_validation.py` (stored benchmark cases).
-- Figures of stored benchmark cases read the benchmark results folder when it exists (`GSIM_BENCHMARK_RESULTS`, default
-  `simulation-benchmarks/results`) and otherwise the committed snapshot in `docs/guide/figures/data/`.
+  `make_superconducting_resonators.py` (reads the resonator snippet on this page).
+- The coupler comparison reads its stored values from `docs/guide/figures/data/`.
 - The mesh, transmon and inductor images are stored images in `docs/assets/plots/`; they were made by the notebooks and pages that
   use them, and are not redrawn here.
 

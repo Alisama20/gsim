@@ -2,13 +2,12 @@
 
 Writes docs/guide/images/couplers-setup.png (static FDTD set-up plots, drawn locally,
 no cloud call) and docs/guide/images/couplers-cross-power.png (stored cloud FDTD runs
-of the 236 nm gap coupler against a femwell supermode model, read from the benchmark
-results folder or from the committed snapshot).
+of the 236 nm gap coupler against a femwell supermode model, read from
+docs/guide/figures/data/couplers_cross_power.json).
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,12 +18,10 @@ import gdsfactory as gf
 import matplotlib.pyplot as plt
 import numpy as np
 from _common import (
-    BENCHMARK_RESULTS,
     LOG,
     apply_style,
-    read_stored_case,
     save,
-    snapshot,
+    stored_data,
 )
 from matplotlib.artist import Artist
 from matplotlib.ticker import MaxNLocator
@@ -93,46 +90,9 @@ def setup_figure() -> None:
     save(fig, "couplers-setup.png")
 
 
-def build_coupler_snapshot() -> dict:
-    """Read the stored cloud FDTD runs and the femwell supermode model."""
-    at_1550 = read_stored_case("coupler.cmt_vs_fdtd_1550.cross-solver.json")
-    band = read_stored_case("coupler.cmt_vs_fdtd_band.cross-solver.json")
-    rows = at_1550["details"]["table_1550"]
-    cell_sizes, converged = set(), []
-    for run in at_1550["details"]["runs"]:
-        sparams = next(
-            (BENCHMARK_RESULTS / "cloud" / "coupler_fdtd" / run["tag"]).glob(
-                "sim-data-*/sparams.json"
-            )
-        )
-        data = json.loads(sparams.read_text(encoding="utf8"))
-        cell_sizes.add(tuple(data["grid"]["cell_size_nm"]))
-        converged.append(bool(data["convergence"]["converged"]))
-    return {
-        "case_1550": at_1550["case_id"],
-        "case_band": band["case_id"],
-        "date": at_1550["date"],
-        "model": at_1550["details"]["model"],
-        "length_um": [r["length_um"] for r in rows],
-        "fdtd_cross_1550": [r["fdtd"] for r in rows],
-        "model_cross_1550": [r["model"] for r in rows],
-        "fdtd_through_1550": [r["through"] for r in rows],
-        "band_nm": [
-            min(band["details"]["wavelengths_compared_nm"]),
-            max(band["details"]["wavelengths_compared_nm"]),
-        ],
-        "worst_band_deviation": {
-            str(k): v for k, v in band["details"]["worst_deviation_per_length"].items()
-        },
-        "cell_size_nm": sorted(cell_sizes),
-        "all_runs_converged": all(converged),
-        "n_runs": len(rows),
-    }
-
-
 def result_figure() -> None:
     """Draw cross power against coupling length: FDTD against the supermode model."""
-    data = snapshot("couplers_cross_power", build_coupler_snapshot)
+    data = stored_data("couplers_cross_power")
     length = np.asarray(data["length_um"], dtype=float)
     fdtd_cross = np.asarray(data["fdtd_cross_1550"])
     model_cross = np.asarray(data["model_cross_1550"])

@@ -11,7 +11,6 @@ import datetime as dt
 import itertools
 import json
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +25,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]  # repository root
 OUT = HERE.parent / "images"
 DATA = HERE / "data"
-# simulation-benchmarks results folder if present; else the snapshot is used.
-BENCHMARK_RESULTS = Path(
-    os.environ.get("GSIM_BENCHMARK_RESULTS", "simulation-benchmarks/results")
-)
-
 DPI = 110
 MAX_BYTES = 300_000
 
@@ -169,35 +163,6 @@ def save(fig, name: str) -> Path:
     return path
 
 
-def read_stored_case(name: str) -> dict:
-    """Read one stored benchmark case."""
-    return json.loads((BENCHMARK_RESULTS / name).read_text(encoding="utf8"))
-
-
-def snapshot(name: str, build) -> dict:
-    """Stored-result data for a figure.
-
-    The data come from the benchmark folder if it is present, else from the committed
-    snapshot.
-
-    ``build()`` reads the benchmark folder and returns a small JSON-serialisable dict.
-    When the folder exists the snapshot file ``data/<name>.json`` is refreshed from it
-    (only when the content changed), so a rerun on a machine without the folder
-    redraws the same figure.
-    """
-    path = DATA / f"{name}.json"
-    where = path.relative_to(ROOT).as_posix()
-    if BENCHMARK_RESULTS.exists():
-        data = build()
-        stored = json.loads(path.read_text(encoding="utf8")) if path.exists() else None
-        if stored == json.loads(json.dumps(data)):
-            LOG.info("snapshot is current: %s", where)
-        else:
-            DATA.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf8"
-            )
-            LOG.info("snapshot refreshed from the benchmark folder: %s", where)
-        return data
-    LOG.info("benchmark folder not found, using the committed snapshot %s", where)
-    return json.loads(path.read_text(encoding="utf8"))
+def stored_data(name: str) -> dict:
+    """Read the committed data of a figure, ``data/<name>.json``."""
+    return json.loads((DATA / f"{name}.json").read_text(encoding="utf8"))
