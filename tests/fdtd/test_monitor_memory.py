@@ -188,3 +188,30 @@ def test_translated_non_grid_aligned_plane_is_not_underestimated():
         monitors=[_plane(region_min=(17, 23, 100), region_max=(1017, 2023, 100))]
     )
     assert _estimate(config)["monitors"][0]["pixels_upper_bound"] >= 10 * 20
+
+
+@pytest.mark.parametrize(
+    ("receiver", "cells"),
+    [
+        (None, 8),
+        ({"kind": "te_like", "te_axis": "y"}, 8),
+        ({"kind": "fundamental", "window_padding_wavelengths": 3.0}, 64),
+    ],
+    ids=["no-override", "override-without-padding", "override-with-padding"],
+)
+def test_each_port_uses_its_own_padding_and_falls_back_to_the_source(receiver, cells):
+    mode = {"kind": "fundamental", "window_padding_wavelengths": 0.1}
+    document = _config(guided=True, cell=50, mode=mode).model_dump(mode="json")
+    ports = document["geometry"]["ports"]
+    ports["o2"] = {**ports["o1"], "phys_group": 4, "normal": (-1, 0, 0)}
+    if receiver is not None:
+        ports["o2"]["mode"] = receiver
+    bounds = {"min": (0, -200, 0), "max": (0, 200, 200)}
+    estimate = _estimate(
+        FDTDConfig.model_validate(document), {"o1": bounds, "o2": bounds}
+    )
+    pixels = {
+        entry["name"]: entry["pixels_upper_bound"] for entry in estimate["monitors"]
+    }
+    assert pixels["o1"] == _expected_guided_pixels(8)
+    assert pixels["o2"] == _expected_guided_pixels(cells)
